@@ -714,7 +714,7 @@ Ví dụ:
     parser.add_argument("--iterations", type=int, default=80,
                         help="Số vòng lặp ACO (mặc định: 80)")
     parser.add_argument("--reroute", type=int, default=60,
-                        help="Reroute mỗi N giây (mặc định: 60)")
+                        help="Xét lại tuyến mỗi N giây trong reroute hoặc fleet adaptive (mặc định: 60)")
     parser.add_argument("--report", type=int, default=120,
                         help="Báo cáo mỗi N bước (mặc định: 120)")
     parser.add_argument("--od-pairs", type=int, default=3,
@@ -734,6 +734,8 @@ if __name__ == "__main__":
         from scripts.osm.fleet import run_fleet
         if args.duration is not None and args.duration <= 0:
             raise SystemExit("--duration phải lớn hơn 0")
+        if args.reroute <= 0:
+            raise SystemExit("--reroute phải lớn hơn 0")
         incident = None
         if args.incident or args.incident_dynamic:
             dynamic = args.incident_dynamic
@@ -752,7 +754,8 @@ if __name__ == "__main__":
                 incident["speed_factor"] = args.incident_speed_factor
         run_fleet(args.cfg or DEFAULT_CFG_FILE, args.net, not args.nogui, args.duration,
                   args.policy, args.seed, args.output_dir, incident=incident,
-                  demand_scale=args.demand_scale, gui_delay=args.gui_delay, pause_at=args.pause_at)
+                  demand_scale=args.demand_scale, gui_delay=args.gui_delay, pause_at=args.pause_at,
+                  reroute_interval=args.reroute)
     elif args.mode == "compare":
         run_compare(
             use_gui      = not args.nogui,

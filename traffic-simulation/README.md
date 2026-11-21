@@ -328,8 +328,8 @@ python -m scripts.osm.osm_runner --mode fleet
 # Chạy năm phương án trên cùng nhu cầu và cùng hạt giống đến khi hết xe
 python -m scripts.osm.osm_runner --mode fleet --nogui --policy compare --seed 51
 
-# Tìm và phân bổ tuyến theo tình trạng hiện tại của toàn mạng
-python -m scripts.osm.osm_runner --mode fleet --nogui --policy adaptive --seed 61
+# Phân bổ tuyến theo giao thông hiện tại, xét lại xe đang chạy mỗi 60 giây mô phỏng
+python -m scripts.osm.osm_runner --mode fleet --nogui --policy adaptive --seed 61 --reroute 60
 
 # Dùng mạng, các tuyến và luồng xe của một cấu hình SUMO khác
 python -m scripts.osm.osm_runner --mode fleet --nogui --cfg duong-dan/ban-do.sumocfg
@@ -344,23 +344,27 @@ python -m scripts.osm.osm_runner --mode fleet --cfg scenarios/sumo-scenarios/bol
 python -B -m scripts.osm.osm_runner --mode fleet --cfg scenarios/sumo-scenarios/bologna/acosta/run.sumocfg --policy adaptive --demand-scale 1 --incident-dynamic --incident-area 300 200 1500 1150 --incident-count 5 --seed 51 --gui-delay 5 --pause-at 3400 --output-dir output/bologna/regional-incident-reduced/gui
 ```
 
-ACO tìm một tuyến thay thế trên các đoạn và lượt rẽ hợp lệ cho loại xe. Hệ thống dùng Dijkstra để dựng các đường rẽ khác từ hành trình ban đầu và cho 4 kiến tìm đường trong 3 vòng trên tối đa 3 hành lang. Mỗi đường đề xuất có thời gian thông thoáng tối đa bằng 130% thời gian của tuyến gốc cộng 15 giây. Khi chỉ có một tuyến phù hợp, xe tiếp tục theo tuyến SUMO đã cấp. Mỗi xe nhận một quyết định lúc xuất phát. Số liệu giao thông tiếp tục cập nhật cho các xe đến sau.
+Hệ thống dùng Dijkstra để dựng các đường vòng theo các lượt rẽ hợp lệ cho loại xe và dùng ACO để tìm thêm lựa chọn trong tối đa 3 hành lang. Mỗi tuyến đề xuất có thời gian thông thoáng tối đa bằng 130% thời gian của tuyến đang xét cộng 15 giây. Khi chỉ có một tuyến phù hợp, xe tiếp tục theo tuyến SUMO đã cấp. Pheromone chỉ tham gia tìm tuyến. Xác suất gán tuyến cho xe được tính riêng từ thời gian di chuyển dự kiến.
 
-| Phương án | Cách chọn khi có hai tuyến |
+| Phương án | Cách phân tuyến |
 |---|---|
 | `original` | Giữ tuyến gốc của từng xe trong SUMO. |
 | `equal` | Mỗi tuyến có xác suất 50%. |
 | `previous` | Ưu tiên tuyến có thời gian ước tính thấp hơn, cộng 2 giây cho mỗi xe sắp đến cùng lối vào đèn. |
 | `queue` | Tính thời gian giải tỏa từ số xe đang chờ, số xe sắp đến và lượng xe thực tế qua lối vào trong từng chu kỳ đèn. |
-| `adaptive` (mặc định) | Tìm lại đường vòng bằng chi phí từng lượt rẽ trên toàn mạng. Xác suất đổi tuyến tăng khi lợi ích dự kiến vượt cả 15 giây và 10% chi phí tuyến gốc. |
+| `adaptive` (mặc định) | Gợi ý theo xác suất giữa tuyến hiện tại và tối đa 3 tuyến thay thế. Tuyến có thời gian dự kiến thấp hơn có xác suất gợi ý cao hơn. Xe đang chạy được xét lại theo chu kỳ. |
 
 Các đoạn đường đều dùng tốc độ quan sát trong SUMO để ước tính thời gian. Ở lối vào có đèn, `queue` lấy giá trị lớn hơn giữa thời gian theo tốc độ và thời gian thông thoáng cộng thời gian giải tỏa, tránh tính trùng thời gian chờ. Khi xe chưa đến, hệ thống dự báo tải cho 120 giây tiếp theo, gộp các xe có giờ đến chênh tối đa 30 giây. Mức khởi đầu là 0,25 xe/giây cho mỗi làn được đèn điều khiển. Sau mỗi chu kỳ hoàn chỉnh có hàng đợi, hệ thống cập nhật mức này bằng trung bình của mức trước và lưu lượng thoát đo được.
 
-Với `adaptive`, khi có xe xuất phát, hệ thống lấy tốc độ và số xe đứng chờ trên toàn mạng qua TraCI, tối đa một lần mỗi 30 giây. Nó làm trơn độ trễ với hằng số thời gian 60 giây và xét số làn phục vụ từng lượt rẽ. Sau mỗi quyết định, tuyến thực tế được ghi vào cửa sổ 120 giây để các xe tiếp theo tính đến tải mới. Khi lợi ích vượt ngưỡng, bộ điều phối tăng dần xác suất chuyển hướng nhưng giữ xác suất dưới 85%. Các ngưỡng và thời gian chờ tại lượt rẽ là giả thiết mô phỏng cần hiệu chỉnh khi dùng cho mạng khác.
+Với `adaptive`, hệ thống lấy tốc độ và số xe đứng chờ trên toàn mạng qua TraCI, tối đa một lần mỗi 30 giây. Độ trễ được làm trơn với hằng số thời gian 60 giây. Khi xe xuất phát hoặc được xét lại, hệ thống ghi phần tải dự kiến theo mã xe cho các lượt rẽ trong 120 giây tiếp theo. Phần tải mới thay thế phần tải cũ và cập nhật ngay chi phí tìm tuyến cho xe đến sau. Chi phí lượt rẽ dùng giá trị lớn hơn giữa độ trễ đo được và tải vượt năng lực dự kiến để hạn chế tính trùng.
+
+Xác suất gợi ý dùng softmax với tham số 30 giây và trộn 0,1% xác suất đều. Xác suất xe áp dụng gợi ý tăng theo lợi ích vượt ngưỡng 15 giây và 10% thời gian dự kiến của tuyến hiện tại. Khi lợi ích nhỏ, bộ điều phối chỉ áp dụng gợi ý với xác suất 1% để tránh chuyển hàng loạt xe vì chênh lệch ước tính nhỏ.
+
+Khi xét lại xe đang chạy, `adaptive` giữ lượt rẽ sắp tới và chỉ đưa vào lựa chọn các đường vòng tiết kiệm ít nhất 15 giây và 10% thời gian dự kiến còn lại. Xe đang trong nút giao hoặc có lịch trình, điểm qua hay điểm dừng bắt buộc tiếp tục theo tuyến hiện tại. Chu kỳ xét lại mặc định là 60 giây mô phỏng và có thể đổi bằng `--reroute`. Các ngưỡng về thời gian và năng lực là giả thiết mô phỏng cần hiệu chỉnh theo từng mạng.
 
 Thêm `--incident` để mô phỏng tác động của một tai nạn bằng cách giảm giới hạn tốc độ trên toàn bộ các làn của một đoạn đường một chiều. Đoạn đường được chọn ngẫu nhiên trong các đoạn dài ít nhất 50 m, cho phép ô tô con và có đường vào/ra. Cùng mạng và `--seed` sẽ chọn cùng vị trí cho mọi chính sách. Mặc định sự cố xảy ra tại giây 900, kéo dài 900 giây và giới hạn tốc độ còn 20% ban đầu. Các tham số `--incident-start`, `--incident-duration`, `--incident-speed-factor` cho phép đổi ba giá trị này. Khi hết thời gian, mỗi làn được phục hồi đúng giới hạn tốc độ trước sự cố. Để xem cả quá trình bắt đầu và phục hồi trong lượt thử ngắn, dùng `--duration 2100`.
 
-Các lượt có sự cố ghi thêm `incidents.csv` trong thư mục chính sách. Tệp ghi thời điểm thực tế, đoạn đường, làn và giới hạn tốc độ trước/sau mỗi lần áp dụng hoặc phục hồi, đơn vị m/s. `summary.csv` có thêm vị trí, lịch sự cố, tỷ lệ tốc độ và `incident_applied` cho biết sự cố đã thực sự được áp dụng. `adaptive` tiếp nhận ảnh hưởng thông qua tốc độ và hàng đợi quan sát được rồi gợi ý tuyến cho các xe xuất phát tiếp theo.
+Các lượt có sự cố ghi thêm `incidents.csv` trong thư mục chính sách. Tệp ghi thời điểm thực tế, đoạn đường, làn và giới hạn tốc độ trước/sau mỗi lần áp dụng hoặc phục hồi, đơn vị m/s. `summary.csv` có thêm vị trí, lịch sự cố, tỷ lệ tốc độ và `incident_applied` cho biết sự cố đã thực sự được áp dụng. `adaptive` dùng tốc độ và hàng đợi quan sát được để gợi ý tuyến lúc xuất phát và khi xét lại xe đang chạy.
 
 `--incident-count` đặt số đoạn tai nạn cố định, mặc định 1. `--demand-scale` nhân số xe trong cùng khoảng thời gian xuất phát, mặc định 1. Trong SUMO-GUI, các đoạn tai nạn có ghim màu và các xe thực sự đổi tuyến chuyển sang màu xanh ngọc. `--gui-delay` đặt độ trễ hiển thị theo mili giây giữa hai bước mô phỏng. `--pause-at` cho phép dừng tại một giây cụ thể để quan sát, nhấn nút chạy để tiếp tục.
 
@@ -381,7 +385,13 @@ Lịch `incident-plan.csv` được tạo trước mô phỏng, gồm mã sự c
 
 Mỗi lượt tạo thư mục riêng trong `output/fleet`. Trong `summary.csv`, `loaded` và `considered` lần lượt đếm xe SUMO nạp và xe được xét. `finished_in_sumo` đếm chuyến kết thúc tại cạnh đích, gồm xe tới bình thường (`arrived`) và xe kết thúc bằng dịch chuyển (`ended_by_teleport`). `arrived_without_teleport` đếm các xe về đích mà suốt hành trình không bị dịch chuyển. `total_s` tính từ giờ xuất phát theo lịch đến lúc mô phỏng ghi nhận kết thúc, kể cả chờ vào mạng. Chỉ số này được ghi khi `complete=True`. Với các lượt có dịch chuyển, cần đọc nó cùng số chuyến bị ảnh hưởng.
 
-Trong từng thư mục phương án, `decisions.csv` ghi quyết định cho từng xe, `cycles.csv` ghi hàng đợi và số xe qua đèn, `teleports.csv` ghi mã xe và thời điểm bắt đầu dịch chuyển, `tripinfo.xml.gz` chứa số liệu chuyến đi gốc của SUMO. Các tệp xuất khác mà bản đồ đã cấu hình có tiền tố riêng cho từng lượt. Để kiểm tra nhanh có thể đặt `--duration 120`. Khi dừng sớm, `requested` đếm các bản ghi chuyến SUMO đã xuất tại thời điểm dừng và `loaded` có thể lớn hơn. Các lượt đối chứng dùng cùng nhu cầu, cùng hạt giống và cùng thiết lập dịch chuyển của cấu hình bản đồ.
+Trong từng thư mục phương án, `decisions.csv` ghi một quyết định lúc xuất phát cho mỗi xe. Với `adaptive`, `reroutes.csv` ghi các lần xét lại có đường vòng đáp ứng ngưỡng. Khi có nhiều tuyến, trường `options` ghi thời gian dự kiến, xác suất gợi ý (`recommendation_probability`) và xác suất thực sự đi từng tuyến (`probability`). Dùng mã xe để đối chiếu các quyết định trong CSV với xe đang chạy trong SUMO-GUI. Trong `summary.csv`, `rerouted` đếm lượt đổi tuyến lúc xuất phát và `rerouted_en_route` đếm lượt đổi tuyến giữa chuyến.
+
+`cycles.csv` ghi hàng đợi và số xe qua đèn, `teleports.csv` ghi mã xe và thời điểm bắt đầu dịch chuyển, `tripinfo.xml.gz` chứa số liệu chuyến đi gốc của SUMO. Các tệp xuất khác mà bản đồ đã cấu hình có tiền tố riêng cho từng lượt. Để kiểm tra nhanh có thể đặt `--duration 120`. Khi dừng sớm, `requested` đếm các bản ghi chuyến SUMO đã xuất tại thời điểm dừng và `loaded` có thể lớn hơn. Các lượt đối chứng dùng cùng nhu cầu, cùng hạt giống và cùng thiết lập dịch chuyển của cấu hình bản đồ.
+
+Kiểm chứng bản cập nhật trên Bologna với hạt giống 51, 8.779 chuyến và cùng lịch 13 sự cố. Tổng thời gian giảm từ 4.070.387 xuống 3.803.488 giây (6,56%) và P95 giảm từ 1.873 xuống 1.795 giây. Cả hai lượt đều về đích đủ xe. Có 1 xe bị SUMO dịch chuyển ở lượt gốc và 2 xe ở lượt `adaptive`. SUMO chấp nhận 304 lần đổi tuyến giữa chuyến. [Bảng kết quả](output/bologna/regional-incident-reduced/runtime-20261121-s51/summary.csv) · [Nhật ký một xe](output/bologna/regional-incident-reduced/runtime-20261121-s51/vehicle-example.csv)
+
+Các số liệu dưới đây là kết quả trước khi bổ sung lựa chọn đa tuyến và xét lại giữa chuyến.
 
 Trong thử nghiệm ban đầu với 10.000 xe trên `map2`, giữ tuyến gốc nhanh nhất trong bốn phương án `original`, `equal`, `previous` và `queue` ở cả hai hạt giống 51 và 52. [Báo cáo thử nghiệm ban đầu](output/fleet/map2/ket-qua.md)
 
@@ -391,4 +401,4 @@ Trong thử nghiệm ban đầu với 10.000 xe trên `map2`, giữ tuyến gố
 
 Với chế độ động trong vùng trung tâm và nhu cầu 1,5 lần, hạt giống 51 tạo 13 tai nạn nhiều mức độ, tối đa 5 đồng thời. Hai lượt đều hoàn thành đủ 13.169 xe. Trong phép thử này, `adaptive` có tổng thời gian cao hơn giữ tuyến **9,41%**, với 66 so với 8 xe bị dịch chuyển. [Lịch sự cố, kết quả đối chứng và lệnh mở SUMO-GUI](output/bologna/regional-incident/ket-qua.md)
 
-Giảm về nhu cầu gốc 8.779 xe và giữ nguyên lịch tai nạn trên, `adaptive` giảm thời gian trung bình từ **7,73 xuống 7,02 phút/xe**, tương đương **9,12%** tổng thời gian. Hai lượt đều hoàn thành đủ xe; giữ tuyến gốc có 1 xe bị dịch chuyển, `adaptive` có 0. Kết quả phản ánh một hạt giống và một vùng. [So sánh hai mức nhu cầu và lệnh chạy lại](output/bologna/regional-incident/ket-qua.md#trường-hợp-giảm-số-xe)
+Giảm về nhu cầu gốc 8.779 xe và giữ nguyên lịch tai nạn trên, `adaptive` giảm thời gian trung bình từ **7,73 xuống 7,02 phút/xe**, tương đương **9,12%** tổng thời gian. Hai lượt đều hoàn thành đủ xe. Giữ tuyến gốc có 1 xe bị dịch chuyển, `adaptive` có 0. Kết quả phản ánh một hạt giống và một vùng. [So sánh hai mức nhu cầu và lệnh chạy lại](output/bologna/regional-incident/ket-qua.md#trường-hợp-giảm-số-xe)

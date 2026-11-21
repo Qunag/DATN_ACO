@@ -38,14 +38,24 @@ groups = [
     ('B3', 'Ba tai nạn cố định', 'multi-incident/verification', {51}),
     ('B4', 'Tai nạn động và 13.169 xe', 'regional-incident/verification', {51}),
     ('B5', 'Tai nạn động và 8.779 xe', 'regional-incident-reduced/verification', {51}),
+    ('B6', 'Phân tuyến giữa chuyến và 8.779 xe', 'runtime-check', {51}),
 ]
+runtime_run = ROOT / 'runtime-check/20261121-210907-497192-s51-compare-incident'
+fixed_sources = {
+    'B5': [ROOT / 'regional-incident-reduced/verification' / name / 'summary.csv' for name in (
+        '20261121-155937-585646-s51-original-incident', '20261121-155937-195375-s51-adaptive-incident')],
+    'B6': [runtime_run / 'summary.csv'],
+}
+runtime_policies = ('original', 'equal', 'previous', 'queue', 'adaptive')
 data = {}
 checks = {}
 for code, title, directory, seeds in groups:
     runs = {}
-    for summary in sorted((ROOT / directory).glob('*/summary.csv')):
+    policies = runtime_policies if code == 'B6' else ('original', 'adaptive')
+    summaries = fixed_sources[code] if code in fixed_sources else sorted((ROOT / directory).glob('*/summary.csv'))
+    for summary in summaries:
         for m in read_csv(summary):
-            if m['policy'] not in ('original', 'adaptive') or m['complete'] != 'True':
+            if m['policy'] not in policies or m['complete'] != 'True':
                 continue
             key = (int(m['seed']), m['policy'])
             assert key not in runs, (code, key)
@@ -85,9 +95,10 @@ for code, title, directory, seeds in groups:
             m.update(source=str(summary.relative_to(ROOT)), raw_count=len(times), raw_total_s=total)
             runs[key] = m
             checks[code, key] = (requirements, trips, events, plan)
-    assert set(runs) == {(s, p) for s in seeds for p in ('original', 'adaptive')}, code
+    assert set(runs) == {(s, p) for s in seeds for p in policies}, code
     for seed in sorted(seeds):
-        assert checks[code, (seed, 'original')] == checks[code, (seed, 'adaptive')], (code, seed)
+        for policy in policies[1:]:
+            assert checks[code, (seed, 'original')] == checks[code, (seed, policy)], (code, seed, policy)
     data[code] = runs
 
 for policy in ('original', 'adaptive'):
@@ -95,6 +106,42 @@ for policy in ('original', 'adaptive'):
 assert len(checks['B4', (51, 'original')][3]) == 13
 for seed in (51, 52, 53):
     assert checks['B1', (seed, 'original')][:2] == checks['B2', (seed, 'original')][:2]
+assert checks['B5', (51, 'original')] == checks['B6', (51, 'original')]
+assert data['B5'][51, 'original']['total_s'] == data['B6'][51, 'original']['total_s']
+
+runtime = {policy: data['B6'][51, policy] for policy in runtime_policies}
+repeat_run = ROOT.parent / 'fleet/20261121-214603-961349-s51-adaptive-incident'
+repeat_summary, = read_csv(repeat_run / 'summary.csv')
+for field, value in runtime['adaptive'].items():
+    if field not in ('source', 'raw_count', 'raw_total_s', 'demand_scale'):
+        assert repeat_summary[field] == value, ('B6 repeat', field)
+assert float(repeat_summary['demand_scale']) == float(runtime['adaptive']['demand_scale'])
+for filename in ('decisions.csv', 'reroutes.csv', 'cycles.csv', 'incident-plan.csv', 'incidents.csv', 'teleports.csv'):
+    assert (repeat_run / 'adaptive' / filename).read_bytes() == (runtime_run / 'adaptive' / filename).read_bytes(), filename
+with gzip.open(repeat_run / 'adaptive/tripinfo.xml.gz', 'rb') as f:
+    repeated_trips = {node.attrib['id']: node.attrib for node in ET.parse(f).getroot().findall('tripinfo')}
+with gzip.open(runtime_run / 'adaptive/tripinfo.xml.gz', 'rb') as f:
+    assert repeated_trips == {node.attrib['id']: node.attrib for node in ET.parse(f).getroot().findall('tripinfo')}
+repeat_summary.update(source='../' + (repeat_run / 'summary.csv').relative_to(ROOT.parent).as_posix(),
+                      raw_count=len(repeated_trips), raw_total_s=float(repeat_summary['total_s']),
+                      counted_as_independent=False)
+runtime_decisions = {row['vehicle']: row for row in read_csv(runtime_run / 'adaptive/decisions.csv')}
+reviews = read_csv(runtime_run / 'adaptive/reroutes.csv')
+reroutes = [row for row in reviews if row['action'] == 'rerouted']
+assert len(reroutes) == int(runtime['adaptive']['rerouted_en_route'])
+assert sum(row['action'] == 'rejected_by_sumo' for row in reviews) == int(runtime['adaptive']['rejected_en_route'])
+for row in reroutes:
+    current = json.loads(row['options'])[0]['edges']
+    selected = row['route'].split()
+    assert selected[:2] == current[:2] and selected[-1] == current[-1] == row['destination']
+
+vehicle = 'Audinot_12_28'
+departure = runtime_decisions[vehicle]
+example, = [row for row in reroutes if row['vehicle'] == vehicle]
+assert departure['action'] == 'kept' and departure['destination'] == example['destination']
+example_options = json.loads(example['options'])
+chosen = next(option for option in example_options if option['edges'] == example['route'].split())
+first_difference = next(i for i, (old, new) in enumerate(zip(example_options[0]['edges'], chosen['edges'])) if old != new)
 
 
 def pooled(code, policy):
@@ -117,8 +164,10 @@ def gain(code, seed=None):
 
 
 manifest = {code: list(runs.values()) for code, runs in data.items()}
+manifest['B6_repeat_check'] = [repeat_summary]
 (QA / 'verified_results.json').write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding='utf-8')
-print('PASS 18 complete runs and 9 matched pairs; raw totals, mean, P95, demand, vehicle parameters and event logs verified')
+print('PASS 23 complete runs; verified raw travel times, matched trips and incidents, and route updates in B6')
+print('PASS B6 repeat at 21:46; identical trip records and all six decision, traffic and incident logs')
 print('Routing gains', {code: round(gain(code), 4) for code in data})
 
 # A standard grouped bar chart compares the two demand levels under one incident schedule.
@@ -269,8 +318,8 @@ def table(headers, rows, widths, font_size=10.5):
 
 p('BÁO CÁO THỰC NGHIỆM\nĐIỀU PHỐI GIAO THÔNG BOLOGNA\nBẰNG ACO CÓ XÉT GIAO THÔNG', 'Title')
 p('Mô phỏng SUMO với nhu cầu gốc và nhu cầu tăng cùng các kịch bản tai nạn', 'Subtitle')
-p('Ngày tổng hợp 21 tháng 11 năm 2026')
-p('Các phép thử cho thấy phương án adaptive cải thiện thời gian ở nhu cầu 8.779 xe, nhưng cho kết quả chậm hơn giữ tuyến gốc ở hai kịch bản 13.169 xe đã thử. Hiệu quả điều phối vì vậy cần được đánh giá theo mức tải và cấu hình sự cố. Báo cáo tổng hợp 18 lượt hoàn thành, ghép thành 9 cặp đối chứng trên mạng Bologna Andrea Costa.')
+p('Cập nhật ngày 21 tháng 11 năm 2026 gồm lượt kiểm tra lặp lúc 21 giờ 46')
+p(f'Ở phép thử B6 trên 8.779 chuyến, adaptive có xét lại xe đang chạy giảm {num(gain("B6"))}% tổng thời gian so với giữ tuyến gốc và thực hiện {runtime["adaptive"]["rerouted_en_route"]} lần đổi tuyến giữa chuyến. Số xe bị SUMO dịch chuyển tăng từ 1 lên 2. Báo cáo trình bày lượt đối chứng năm chính sách này cùng 18 lượt thuộc 9 cặp thực nghiệm trước trên mạng Bologna Andrea Costa.')
 h('1 Mục tiêu và phạm vi')
 p('Mục tiêu của đồ án là giảm tổng thời gian từ giờ xuất phát theo lịch đến khi kết thúc chuyến của toàn bộ phương tiện. Khi nhiều xe cùng chọn một tuyến đang nhanh, tải mới có thể làm tuyến đó chậm đi. Hệ thống cần dùng tình trạng giao thông và xác suất phân tuyến để hạn chế hiện tượng dồn xe vào một đường.')
 p('Phạm vi thực nghiệm gồm mạng đường, luồng xe, xe buýt, điểm dừng và đèn tín hiệu của cấu hình Bologna có sẵn. Tai nạn được mô phỏng bằng giảm giới hạn tốc độ trên một đoạn đường. Các lượt đối chứng so sánh giữ tuyến gốc của SUMO với adaptive của dự án.')
@@ -280,29 +329,28 @@ table(['Mã', 'Nhu cầu mỗi lượt', 'Điều kiện', 'Hạt giống'], [
     ['B3', '13.169 xe', 'Ba tai nạn cố định đồng thời', '51'],
     ['B4', '13.169 xe', 'Tai nạn động trong vùng', '51'],
     ['B5', '8.779 xe', 'Cùng lịch tai nạn động với B4', '51'],
+    ['B6', '8.779 xe', 'Cùng lịch với B5, xét lại tuyến giữa chuyến', '51'],
 ], [1.2, 3, 8, 2.5])
-p('Câu hỏi đánh giá là adaptive tiết kiệm được bao nhiêu thời gian trong từng điều kiện, các chuyến chậm bị ảnh hưởng ra sao và việc hoàn thành có phụ thuộc vào cơ chế dịch chuyển xe của SUMO hay không.')
+p('B1 đến B5 dùng bản adaptive chỉ quyết định khi xe xuất phát. B6 dùng bản cập nhật gợi ý đa tuyến và xét lại xe đang chạy. Cả hai phiên bản được đánh giá theo tổng thời gian, thời gian của các chuyến chậm và số xe bị SUMO dịch chuyển.')
 
-page('2 Cơ chế điều phối hiện tại')
-p('Mô phỏng dùng Eclipse SUMO 1.27.1. Python kết nối với SUMO qua TraCI để đọc tốc độ, xe đứng chờ và trạng thái xuất phát, đồng thời gửi tuyến thay thế hợp lệ cho phương tiện. Cấu hình đầu vào là scenarios/sumo-scenarios/bologna/acosta/run.sumocfg.')
-p('Khi một xe xuất phát, hệ thống giữ điểm đầu và điểm cuối, loại phương tiện và các điểm dừng bắt buộc. Xe có tuyến dịch vụ cố định được giữ hành trình. Dijkstra dựng các hành lang thay thế trên những lượt rẽ được phép. ACO tìm tuyến trong tối đa ba hành lang bằng bốn kiến và ba vòng lặp. Cơ chế kiểm tra loại bỏ đường lặp và lượt quay đầu mới không có trong tuyến gốc.')
-p('Chi phí của adaptive được tính theo thời gian thông thoáng, độ trễ quan sát, thời gian chờ ước tính ở lượt rẽ và phần tải từ các xe vừa được phân tuyến. Phần độ trễ quan sát và tải dự kiến được gộp bằng giá trị lớn hơn. Các tham số này là giả thiết mô phỏng, cần hiệu chỉnh bằng dữ liệu thực tế.')
-table(['Thành phần', 'Thiết lập đang dùng'], [
-    ['Lấy mẫu giao thông', 'Tối đa một lần mỗi 30 giây khi có xe xuất phát'],
+page('2 Cơ chế gợi ý và gán tuyến')
+p('Mô phỏng dùng Eclipse SUMO 1.27.1. Qua TraCI, bộ điều phối đọc tốc độ và số xe đang chờ, sau đó gán tuyến thay thế cho từng mã xe [5]. Điểm đến, loại xe và các điểm dừng bắt buộc được giữ theo hành trình đã yêu cầu.')
+p('Dijkstra dựng đường vòng qua các lượt rẽ hợp lệ. ACO dùng bốn kiến và ba vòng lặp để tìm tuyến trong tối đa ba hành lang. Pheromone hướng dẫn kiến tìm đường. Xác suất gợi ý cho phương tiện được tính riêng từ thời gian di chuyển dự kiến của các tuyến [1].')
+p('Ước tính thời gian gồm thời gian chạy thông thoáng, thời gian chờ lượt rẽ và độ trễ. Mô hình lấy giá trị lớn hơn giữa độ trễ quan sát và phần tải vượt năng lực dự kiến. Khi một xe được xét, phần tải dự kiến cũ của xe được thay bằng tải trên tuyến còn lại. Xe được xét tiếp theo dùng ngay trọng số đã cập nhật.')
+table(['Thành phần', 'Thiết lập trong B6'], [
+    ['Lấy mẫu giao thông', 'Tối đa một lần mỗi 30 giây'],
     ['Làm trơn độ trễ', 'Hằng số thời gian 60 giây'],
-    ['Ghi nhớ xe vừa được phân tuyến', 'Cửa sổ 120 giây'],
-    ['Giới hạn đường vòng', 'Thời gian thông thoáng không quá 130% tuyến gốc cộng 15 giây'],
-    ['Lợi ích tối thiểu để đổi tuyến', 'Phải vượt cả 15 giây và 10% chi phí tuyến gốc'],
-    ['Thời điểm quyết định', 'Một lần khi xe xuất phát'],
+    ['Dự báo tải theo mã xe', 'Cửa sổ 120 giây cho các lượt rẽ sắp tới'],
+    ['Giới hạn đường vòng', 'Thời gian thông thoáng tối đa bằng 130% tuyến đang xét cộng 15 giây'],
+    ['Lúc xe xuất phát', 'Gợi ý giữa tuyến đang xét và tối đa ba tuyến thay thế'],
+    ['Khi xe đang chạy', 'Xét lại mỗi 60 giây. Đường vòng phải tiết kiệm ít nhất 15 giây và 10% thời gian dự kiến còn lại'],
 ], [5.2, 9.5])
-p('Gọi Cg là chi phí tuyến gốc và Ct là chi phí tuyến thay thế, đều tính bằng giây. Lợi ích còn lại sau ngưỡng là G = max(0, Cg − Ct − max(15, 0,1 × Cg)). Xác suất đổi tuyến là p = 0,85 × G / (G + 30). Lợi ích lớn hơn làm xác suất đổi tuyến tăng; xác suất luôn dưới 85%.')
-h('Cách dùng tên T ACO trong đồ án', 2)
-p('ACO là phương pháp tối ưu dựa trên kiến ảo và pheromone [1]. Trong đồ án, có thể định nghĩa T-ACO là Traffic-Aware ACO, tức ACO được cấp chi phí có xét giao thông. Adaptive hiện kết hợp Dijkstra, ACO, quan sát giao thông và phân tuyến theo xác suất. Các phép thử này so sánh toàn bộ hệ thống adaptive với giữ tuyến gốc; chúng chưa tách riêng đóng góp của ACO hoặc kiểm chứng một biến thể T-ACO từ một bài báo cụ thể.')
-p('Các xe đang đi tiếp tục chịu tốc độ mới khi có sự cố và giữ tuyến đã cấp. Chưa có quyết định đổi tuyến liên tục cho xe đang chạy. Hệ thống được kiểm chứng trong các lượt SUMO; giao diện web hiện chưa đồng bộ trực tiếp toàn bộ xe và sự cố của các lượt này.')
+p('Gợi ý dùng softmax với tham số 30 giây, trộn 0,1% xác suất đều để các tuyến hợp lệ vẫn có cơ hội được chọn. Gọi G là số giây tiết kiệm của tuyến thay thế tốt nhất sau khi trừ ngưỡng lớn hơn giữa 15 giây và 10%. Xác suất áp dụng gợi ý là giá trị lớn hơn giữa 1% và 0,85 × G / (G + 30), với G tối thiểu bằng 0. Xe giữ tuyến hiện tại nếu không áp dụng gợi ý.')
+p('Khi xét lại, hệ thống giữ lượt rẽ sắp tới và bỏ qua xe đang trong nút giao hoặc có lịch trình, điểm qua hay điểm dừng bắt buộc. B1 đến B5 dùng một tuyến thay thế và xác suất có thể bằng 0 tại lúc xuất phát. Các tham số trong cả hai phiên bản cần được hiệu chỉnh theo dữ liệu thực tế.')
 
 page('3 Thiết lập các kịch bản tai nạn')
 p('B1 dùng nhu cầu gốc 8.779 xe và không thêm sự cố. B2 giữ nhu cầu này, hạ tốc độ còn 20% từ giây 900 đến trước giây 1.800 trên một đoạn chọn ngẫu nhiên. Với hạt giống 51, 52 và 53, các đoạn tương ứng là 200, 38 và 44. B3 dùng hệ số nhu cầu 1,5, tạo 13.169 xe cùng ba đoạn 200, 33 và 135 bị giảm tốc trong cùng khoảng thời gian.')
-p('B4 và B5 dùng một lịch động giống nhau trong vùng chữ nhật 300 200 1500 1150 theo tọa độ SUMO địa phương, đơn vị mét. Vùng có 65 đoạn đủ điều kiện. Đoạn được chọn dài ít nhất 50 m, cho phép ô tô con, có đường vào và ra, toàn bộ đường hình học nằm trong vùng. Hệ thống thử tạo sự cố cách nhau 120–300 giây, từ giây 900 đến trước 3.600, tối đa năm sự cố đồng thời.')
+p('B4, B5 và B6 dùng cùng lịch động trong vùng chữ nhật 300 200 1500 1150 theo tọa độ SUMO địa phương, đơn vị mét. Vùng có 65 đoạn đủ điều kiện. Đoạn được chọn dài ít nhất 50 m, cho phép ô tô con, có đường vào và ra, toàn bộ đường hình học nằm trong vùng. Hệ thống thử tạo sự cố cách nhau 120–300 giây, từ giây 900 đến trước 3.600, tối đa năm sự cố đồng thời.')
 table(['Mức độ', 'Tốc độ còn lại', 'Thời gian', 'Trọng số lấy mẫu'], [
     ['Nhẹ', '70%', '5 phút', '4'], ['Vừa', '40%', '10 phút', '3'],
     ['Nặng', '20%', '20 phút', '2'], ['Rất nặng', '10%', '30 phút', '1'],
@@ -316,13 +364,13 @@ table(['Sự cố', 'Đoạn', 'Mức độ', 'Bắt đầu phút', 'Phục hồ
 p('Có 13 sự cố gồm sáu nhẹ, ba vừa, ba nặng và một rất nặng. Sự cố cuối phục hồi ở phút 79. Giới hạn năm điểm là số đang hoạt động đồng thời, không phải tổng số sự cố của cả lượt.')
 
 page('4 Kết quả tổng hợp')
-p('Chỉ đưa các lượt complete=True vào bảng. Với B1 và B2, thời gian trung bình được gộp từ toàn bộ 26.337 chuyến của ba hạt giống cho mỗi chính sách. B3, B4 và B5 mỗi chính sách có một lượt. Mức cải thiện tính bằng 100 × (tổng thời gian gốc − tổng thời gian adaptive) / tổng thời gian gốc trong cùng nhóm; giá trị âm biểu thị adaptive chậm hơn.')
+p('Bảng so sánh các lượt hoàn tất. B1 và B2 gộp 26.337 chuyến của ba hạt giống cho mỗi chính sách. B3 đến B6 dùng hạt giống 51. Mức cải thiện là 100 × (tổng thời gian gốc − tổng thời gian adaptive) / tổng thời gian gốc. Giá trị âm biểu thị adaptive chậm hơn.')
 overview = []
 for code, title, directory, seeds in groups:
     jumps = [sum(int(m['teleported_vehicles']) for (_, pol), m in data[code].items() if pol == policy) for policy in ('original', 'adaptive')]
     overview.append([code, num(pooled(code, 'original')[0]), num(pooled(code, 'adaptive')[0]), num(gain(code)) + '%', f'{jumps[0]} / {jumps[1]}'])
 table(['Mã', 'Gốc phút mỗi xe', 'Adaptive phút mỗi xe', 'Cải thiện', 'Xe dịch chuyển gốc và adaptive'], overview, [1.2, 3.2, 3.5, 2.5, 4.3])
-p('B1 cải thiện 5,24% và B2 cải thiện 6,78%, các lượt đều không có dịch chuyển. B3 có thời gian adaptive cao hơn 2,21%, số xe bị dịch chuyển tăng từ 4 lên 7. B4 cao hơn 9,41%, số xe bị dịch chuyển tăng từ 8 lên 66. B5 cải thiện 9,12%, có 0 xe bị dịch chuyển ở adaptive so với 1 ở giữ tuyến gốc.')
+p(f'B1 và B2 cải thiện thời gian, với tất cả xe tự về đích. Ở mức 13.169 xe, tổng thời gian tăng 2,21% trong B3 và 9,41% trong B4. Ở mức 8.779 xe với lịch động, adaptive chỉ xét lúc xuất phát cải thiện 9,12% trong B5. Bản xét lại giữa chuyến cải thiện {num(gain("B6"))}% trong B6.')
 image_path = QA / 'demand_comparison.png'
 if image_path.exists():
     para = p('')
@@ -330,68 +378,84 @@ if image_path.exists():
     run = para.add_run()
     picture = run.add_picture(str(image_path), width=Cm(15.5))
     picture._inline.docPr.set('descr', 'Thời gian trung bình với cùng lịch tai nạn động. Với 8.779 xe, giữ tuyến gốc 7,73 phút và adaptive 7,02 phút. Với 13.169 xe, giữ tuyến gốc 23,46 phút và adaptive 25,67 phút.')
-    p('Hình 1 Cùng lịch tai nạn động và hạt giống 51 ở hai mức nhu cầu', 'Caption')
+    p('Hình 1 Hai mức nhu cầu trong B4 và B5 với bản chỉ xét lúc xuất phát', 'Caption')
 p('Giảm từ 13.169 xuống 8.779 xe tương đương khoảng 33,3% số xe. Thời gian giảm giữa hai mức nhu cầu phản ánh việc giảm tải. Lợi ích của điều phối được xác định bằng cách so sánh hai chính sách tại cùng số xe. Không thể quy toàn bộ mức giảm giữa hai nhu cầu cho thuật toán.')
 
 page('5 Chỉ số và số liệu chi tiết')
 p('Thời gian một chuyến T được tính từ giờ xuất phát yêu cầu đến lúc tới đích bằng các trường của TripInfo [3]. T = arrival − depart + departDelay. Cách tính này bao gồm cả thời gian chờ để được đưa vào mạng. Tổng thời gian là tổng T của các xe; trung bình là tổng chia số chuyến. Trong báo cáo, P95 là giá trị tại vị trí làm tròn lên của 95% số chuyến sau khi sắp xếp tăng dần.')
 details = []
-for code, title, directory, seeds in groups:
+for code, title, directory, seeds in groups[:-1]:
     for seed in sorted(seeds):
         o, a = (data[code][seed, policy] for policy in ('original', 'adaptive'))
         details.append([f'{code}  seed {seed}', num(float(o['mean_s']) / 60), num(float(a['mean_s']) / 60), num(float(o['p95_s']) / 60), num(float(a['p95_s']) / 60), f"{o['teleported_vehicles']} / {a['teleported_vehicles']}", a['rerouted']])
-table(['Nhóm và seed', 'TB gốc', 'TB adaptive', 'P95 gốc', 'P95 adaptive', 'Xe dịch chuyển gốc và adaptive', 'Xe đổi tuyến adaptive'], details, [3.0, 1.65, 2.0, 1.65, 2.0, 2.9, 2.0], font_size=9.8)
-p('Bốn cột thời gian trong bảng dùng phút. P95 của từng lượt được tính từ dữ liệu chuyến gốc. Không lấy trung bình các P95 để tạo P95 chung. Các xe đổi tuyến là số xe được hệ thống gửi tuyến mới thành công.')
-p('Cả 18 lượt kết thúc đủ số chuyến yêu cầu, không có xe chưa kết thúc, không có xe bị loại vì nguyên nhân khác và không có sự kiện từ chối tuyến. Chỉ số xe va chạm của SUMO bằng 0 trong các lượt này. Giá trị đó mô tả trạng thái mô phỏng, không chứng minh an toàn giao thông ngoài thực tế.')
+table(['Nhóm và seed', 'TB gốc', 'TB adaptive', 'P95 gốc', 'P95 adaptive', 'Xe dịch chuyển gốc và adaptive', 'Đổi tuyến lúc xuất phát'], details, [3.0, 1.65, 2.0, 1.65, 2.0, 2.9, 2.0], font_size=9.8)
+p('Bốn cột thời gian trong bảng B1 đến B5 dùng phút. P95 được tính riêng cho từng lượt từ dữ liệu chuyến gốc. Cột cuối đếm số lần adaptive gán tuyến mới thành công lúc xuất phát. B6 được trình bày trong mục kế tiếp.')
+p('Cả 23 lượt kết thúc đủ số chuyến yêu cầu. Số chuyến chưa kết thúc, số lần SUMO từ chối tuyến và chỉ số xe va chạm đều bằng 0. Các chỉ số này mô tả hành vi trong mô phỏng.')
 h('Cách đọc các lần dịch chuyển xe', 2)
 p('Teleport là cơ chế SUMO đưa xe ra khỏi dòng giao thông rồi tìm cách đưa trở lại tuyến, chẳng hạn khi xe đứng chờ quá lâu [4]. Một xe có thể bị dịch chuyển nhiều lần. Vì vậy cần phân biệt số xe bị ảnh hưởng với số sự kiện. B4 adaptive có 66 xe bị ảnh hưởng và 69 sự kiện, so với 8 xe và 8 sự kiện của tuyến gốc.')
 p('Thời gian báo cáo vẫn bao gồm các chuyến từng bị dịch chuyển. Việc complete=True chỉ xác nhận nhu cầu đã kết thúc trong SUMO. Ở các lượt có teleport, kết quả cần được đọc cùng số xe bị ảnh hưởng. Khi tải cao, một số xe buýt của B4 adaptive còn được SUMO bỏ qua điểm dừng sau dịch chuyển, nên chưa thể kết luận chất lượng phục vụ vận tải công cộng được bảo đảm.')
 
-page('6 Nhận định và hướng phát triển')
+page('6 Kiểm chứng phân tuyến giữa chuyến')
+p('Trong B6, cả năm chính sách dùng đúng cùng 8.779 hành trình, hạt giống 51 và nhật ký 13 sự cố. Equal chia xác suất bằng nhau giữa hai tuyến. Previous tính thêm tải của các xe sắp đến. Queue ước tính thời gian giải tỏa hàng chờ tại các lối vào đèn.')
+table(['Chính sách', 'Tổng giây', 'TB giây', 'P95 giây', 'Xe dịch chuyển', 'Đổi giữa chuyến'], [
+    [policy, num(float(r['total_s']), 0), num(float(r['mean_s'])), num(float(r['p95_s']), 0),
+     r['teleported_vehicles'], r['rerouted_en_route']] for policy, r in runtime.items()
+], [2.65, 3.2, 2.15, 2.15, 2.2, 2.35])
+adaptive = runtime['adaptive']
+p(f'Adaptive giảm {num(gain("B6"))}% tổng thời gian so với giữ tuyến gốc và đưa P95 từ 1.873 xuống 1.795 giây. SUMO chấp nhận {adaptive["rerouted"]} lần đổi tuyến lúc xuất phát và {len(reroutes)} lần giữa chuyến trên {len({row["vehicle"] for row in reroutes})} xe. Số xe về đích mà không bị dịch chuyển là 8.777, so với 8.778 khi giữ tuyến gốc.')
+h('Ví dụ điều phối một xe', 2)
+p(f'Xe {vehicle} giữ tuyến khi được xét lúc xuất phát ở giây {num(float(departure["time_s"]), 0)}. Ở giây {num(float(example["time_s"]), 0)}, xe đang ở đoạn {example["edge"]}. TraCI giữ lượt rẽ kế tiếp vào đoạn {chosen["edges"][1]} và đích {example["destination"]}. Sau đoạn {chosen["edges"][first_difference - 1]}, tuyến mới đi vào {chosen["edges"][first_difference]} thay cho {example_options[0]["edges"][first_difference]}.')
+p(f'Tại thời điểm chọn, hệ thống dự báo {num(example_options[0]["estimated_s"])} giây cho tuyến đang đi và {num(chosen["estimated_s"])} giây cho tuyến mới. Tuyến được áp dụng có xác suất gợi ý {num(100 * chosen["recommendation_probability"])}% và xác suất gán {num(100 * chosen["probability"])}% sau khi tính mức chấp nhận gợi ý.')
+legacy_adaptive = data['B5'][51, 'adaptive']
+extra_time = 100 * (float(adaptive['total_s']) / float(legacy_adaptive['total_s']) - 1)
+p(f'Trên cùng kịch bản, bản B6 có tổng thời gian cao hơn {num(extra_time)}% so với bản B5 chỉ xét lúc xuất phát. B6 xác nhận khả năng đổi tuyến khi xe đang lưu thông. Cần phép thử riêng để đo tác động của tính năng này vì B6 đồng thời thay đổi tập tuyến, xác suất gán và dự báo tải.')
+h('Kiểm tra chạy lặp cùng cấu hình', 2)
+p('Lượt adaptive bắt đầu lúc 21 giờ 46 ngày 21 tháng 11 cho kết quả trùng B6 trên cả 8.779 bản ghi TripInfo và sáu nhật ký quyết định, xét lại tuyến, giao thông, lịch sự cố, diễn biến sự cố và dịch chuyển. Tổng thời gian vẫn là 3.803.488 giây, với 304 lần đổi tuyến giữa chuyến. Đây là kiểm tra tái lập cùng seed 51, không làm tăng số mẫu độc lập hoặc chứng minh hiệu quả trên các seed khác.')
+
+page('7 Nhận định và hướng phát triển')
 h('Những kết luận được số liệu hỗ trợ', 2)
-p('Ở nhu cầu gốc 8.779 xe, adaptive cải thiện trung bình trong cả ba nhóm đã thử. Trường hợp một tai nạn được lặp ở ba hạt giống, còn trường hợp động trong vùng hiện có một hạt giống. Ở nhu cầu 13.169 xe, hai cấu hình đã thử đều cho adaptive chậm hơn giữ tuyến gốc. Kết quả cho thấy cần kiểm tra khả năng chịu tải và điều chỉnh phương án điều phối trước khi mở rộng kết luận.')
-p('Giả thuyết cần kiểm tra là các tuyến vòng và nút giao thay thế không còn đủ khả năng tiếp nhận tải cao, trong khi ước lượng chi phí có độ trễ và mỗi xe chỉ được xét tuyến khi xuất phát. Muốn xác nhận, cần đọc hàng đợi, số xe qua nút và quyết định phân tuyến theo thời gian. Các kết quả tổng hợp hiện chưa xác định được một nguyên nhân riêng lẻ.')
+p('Ở nhu cầu gốc 8.779 xe, adaptive cải thiện thời gian so với giữ tuyến gốc trong các nhóm đã thử. Cả hai cấu hình 13.169 xe đều cho bản chỉ xét lúc xuất phát chậm hơn. Lượt B6 kiểm chứng cách gán tuyến giữa chuyến ở mức nhu cầu gốc. Khả năng chịu tải của bản cập nhật vẫn cần được đo ở mức 13.169 xe.')
+p('Một giả thuyết cần kiểm tra là đường vòng và nút giao thay thế thiếu khả năng tiếp nhận khi tải tăng. Có thể kiểm tra nhóm xe bị chậm bằng số xe qua nút, độ dài hàng đợi và thời điểm các xe được phân vào tuyến. Kết quả tổng hợp cho biết mức chênh lệch thời gian giữa chính sách.')
 h('Giới hạn của thí nghiệm', 2)
-p('B3, B4 và B5 chỉ dùng hạt giống 51. Các mức giảm tốc và thời gian phục hồi được chọn để tạo thí nghiệm, chưa hiệu chỉnh từ thống kê tai nạn Bologna. Sự cố ảnh hưởng cả một đoạn đường và chưa mô tả hiện trường vật lý. Mạng là dữ liệu khu vực thực, nhưng kết quả vẫn là mô phỏng với nhu cầu và mô hình hành vi của kịch bản SUMO.')
+p('B3 đến B6 chỉ dùng hạt giống 51. Mức giảm tốc và thời gian phục hồi là giả thiết thí nghiệm. Sự cố được mô hình hóa theo từng đoạn đường. Kết quả phản ánh nhu cầu và hành vi phương tiện trong SUMO. Bộ điều phối này đã được kiểm chứng qua TraCI và chưa kết nối điều khiển từ Flutter.')
 p('Chưa có cặp 13.169 xe không sự cố trong bộ kết quả này để tách riêng tác động của tai nạn khi tải cao. B3 và B4 khác cả vị trí, thời gian và mức độ sự cố nên chưa thể dùng chênh lệch của chúng làm phép đo riêng cho ưu thế của mô hình động. Chưa có phép thử tách ACO khỏi Dijkstra và xác suất điều phối.')
 h('Các bước đề xuất tiếp theo', 2)
-p('Trước hết, lặp B3 đến B5 với nhiều hạt giống và bổ sung nền 13.169 xe không sự cố. Nếu muốn tách biến thiên giao thông khỏi biến thiên vị trí tai nạn, cần điều khiển riêng hạt giống tạo nhu cầu và hạt giống lịch sự cố. Đây là hướng mở rộng cần triển khai, không phải tùy chọn hiện có.')
-p('Tiếp theo, dùng cycles.csv và decisions.csv để xác định nút tiếp nhận quá tải, hiệu chỉnh dự báo thời gian và mức phân tuyến. Sau đó mới thử đổi tuyến định kỳ cho xe đang chạy, kèm thời gian chờ giữa các lần đổi và ngưỡng lợi ích để hạn chế đổi qua lại. Cần giữ các ràng buộc loại xe, điểm dừng và hành trình dịch vụ.')
+p('Trước hết, lặp B6 với nhiều hạt giống và cả hai mức nhu cầu. Bổ sung lượt 13.169 xe không sự cố để có đối chứng khi tải cao. Tách hạt giống lịch sự cố và hạt giống tạo nhu cầu khi cần đo độ nhạy với từng yếu tố.')
+p('Để đo riêng tác động của xét lại giữa chuyến, chạy hai lượt với cùng cách tìm và phân tuyến lúc xuất phát, rồi bật xét lại ở một lượt. Dùng decisions.csv, reroutes.csv và cycles.csv để đối chiếu thời điểm đổi tuyến với hàng đợi tại các nút tiếp nhận.')
 p('Cuối cùng, làm phép thử tách thành phần giữa giữ tuyến, Dijkstra theo giao thông và Dijkstra kết hợp ACO, đồng thời đo thời gian tính toán. Để tiến gần ứng dụng thực, cần kiểm chứng dữ liệu tốc độ thực, độ trễ quan sát và tỷ lệ tài xế làm theo gợi ý. Các bước này là đề xuất nghiên cứu, chưa có kết quả trong báo cáo.')
 
-page('7 Cách tái lập và quan sát trong SUMO GUI')
-p('Chạy trong PowerShell tại thư mục dự án, với SUMO, Python và SUMO_HOME đã được thiết lập. Khai báo các tham số chung và lịch động như sau.')
+page('8 Cách tái lập và quan sát trong SUMO GUI')
+p('Các lệnh PowerShell dưới đây dùng mã nguồn hiện tại để chạy lại B6 và quan sát xe mẫu. Cần cài SUMO, Python và thiết lập SUMO_HOME.')
 commands = '''Set-Location "D:\\study\\DATN\\traffic-simulation"
 $cfg = "scenarios/sumo-scenarios/bologna/acosta/run.sumocfg"
 $common = @("-B", "-m", "scripts.osm.osm_runner",
-    "--mode", "fleet", "--cfg", $cfg, "--seed", "51")
+    "--mode", "fleet", "--cfg", $cfg, "--seed", "51", "--reroute", "60")
 $dynamic = @("--incident-dynamic", "--incident-area",
     "300", "200", "1500", "1150", "--incident-count", "5")
 
-foreach ($policy in @("original", "adaptive")) {
-    python @common @dynamic --nogui --policy $policy `
-        --demand-scale 1 `
-        --output-dir output/bologna/regional-incident-reduced/verification
-}
+python @common @dynamic --nogui --policy compare `
+    --demand-scale 1 --output-dir output/bologna/runtime-check
 
 python @common @dynamic --policy adaptive --demand-scale 1 `
-    --gui-delay 5 --pause-at 3400 `
-    --output-dir output/bologna/regional-incident-reduced/gui'''
+    --gui-delay 5 --pause-at 899 `
+    --output-dir output/bologna/runtime-check-gui'''
 for line in commands.splitlines():
     p(line, 'Commands')
 (QA / 'reproduce.ps1').write_text(commands, encoding='utf-8-sig')
-p('Để chạy B4, dùng các lệnh động trên với demand-scale bằng 1.5 và thư mục kết quả riêng. B5 dùng 1. Mỗi lần chạy tạo thư mục có thời gian riêng, thuận tiện giữ lại các lượt kiểm chứng.')
-table(['Nhóm', 'Thiết lập khác trên tham số chung'], [
+p('Lệnh đầu chạy đủ năm chính sách. Khi kết thúc, lấy đường dẫn tại dòng Fleet output và mở summary.csv để so original với adaptive. Khóa seed, tệp cấu hình, lịch sự cố và nhu cầu khi lặp lại đối chứng.')
+p(f'Với lệnh GUI, mô phỏng dừng ở giây 899. Tìm xe {vehicle} theo mã rồi chạy tiếp qua giây 900. Xe vừa đổi tuyến có màu xanh ngọc. Dùng decisions.csv để xem quyết định lúc xuất phát và reroutes.csv để xem lượt xét lại giữa chuyến.')
+h('Cấu hình các thực nghiệm trước', 2)
+p('Kết quả B1 đến B5 dùng bản điều phối chỉ xét lúc xuất phát. Để tái lập các số liệu đó, cần dùng phiên bản điều phối tương ứng với các thiết lập dưới đây.')
+table(['Nhóm', 'Thiết lập trên cấu hình Bologna'], [
     ['B1', 'Không thêm $dynamic, demand-scale 1, chạy seed 51 52 53'],
     ['B2', 'Không thêm $dynamic, dùng --incident, demand-scale 1, seed 51 52 53'],
     ['B3', 'Không thêm $dynamic, dùng --incident --incident-count 3, demand-scale 1.5, seed 51'],
     ['B4', 'Thêm $dynamic, demand-scale 1.5, seed 51'],
     ['B5', 'Thêm $dynamic, demand-scale 1, seed 51'],
 ], [1.5, 13.2])
-p('Trong GUI, vùng tai nạn có viền xanh. Đoạn đường và ghim chuyển vàng, cam, đỏ hoặc đỏ sẫm theo mức độ, rồi được gỡ khi phục hồi. Xe đổi tuyến có màu xanh ngọc. Lệnh minh họa dừng ở giây 3.400, lúc có năm sự cố đang hoạt động; nhấn nút chạy để tiếp tục.')
-p('Không đặt duration cho các lượt đánh giá đầy đủ. Lượt dừng ở 120 giây chỉ kiểm tra khả năng chạy. Các tệp cần đọc là summary.csv, tripinfo.xml.gz, decisions.csv, cycles.csv, teleports.csv, incidents.csv và incident-plan.csv của chế độ động.')
+p('Để đối chứng toàn bộ nhu cầu, để SUMO chạy đến khi hết xe. Lượt dừng ở 120 giây chỉ dùng để kiểm tra khả năng khởi chạy.')
 
-page('8 Nguồn dữ liệu và tài liệu tham khảo')
+page('9 Nguồn dữ liệu và tài liệu tham khảo')
 p('Các nguồn dưới đây trỏ đến bảng tổng hợp gốc. Thư mục chính sách cạnh mỗi bảng chứa nhật ký chuyến, phân tuyến, hàng đợi và sự cố. Các lượt GUI trùng kết quả được loại khỏi phép gộp để tránh đếm lại cùng một thí nghiệm.')
 for code, title, directory, seeds in groups:
     para = p(f'{code}  {title}. ')
@@ -401,15 +465,23 @@ for code, title, directory, seeds in groups:
     for n, ((seed, source), policies) in enumerate(sorted(unique.items())):
         if n:
             para.add_run('  |  ')
-        name = 'hai chính sách' if len(policies) == 2 else policies[0]
+        name = 'năm chính sách' if code == 'B6' else 'hai chính sách' if len(policies) == 2 else policies[0]
         link(para, f'Seed {seed} {name}', '../' + source.replace('\\', '/'))
-p('Đã tính lại tổng thời gian, trung bình và P95 của 18 lượt từ tripinfo.xml.gz. Các cặp đối chứng đã được so mã xe, điểm đi và đến, giờ xuất phát yêu cầu, loại xe và hệ số tốc độ. Lịch và nhật ký sự cố khớp giữa hai chính sách trong từng cặp. Lịch động B4 và B5 cũng khớp nhau.')
+para = p('Kiểm tra lặp B6 lúc 21 giờ 46 cùng seed 51 không gộp thêm vào kết quả. ')
+link(para, 'Bảng tổng hợp lượt chạy lặp', '../' + repeat_summary['source'])
+para = p('Nhật ký B6. ')
+for label, filename in [('Quyết định xuất phát', 'decisions.csv'), ('Xét lại giữa chuyến', 'reroutes.csv')]:
+    link(para, label, '../' + (runtime_run / 'adaptive' / filename).relative_to(ROOT).as_posix())
+    if filename == 'decisions.csv':
+        para.add_run('  |  ')
+p('Tổng thời gian, trung bình và P95 của 23 lượt được tính lại từ TripInfo. Đối chứng kiểm tra mã xe, điểm đi và đến, giờ xuất phát, loại xe và hệ số tốc độ. Lịch và nhật ký sự cố khớp trong mỗi nhóm đối chứng. B4, B5 và B6 dùng cùng lịch động.')
 h('Tài liệu phương pháp và mô phỏng', 2)
 references = [
     ('[1] Dorigo M Di Caro G và Gambardella L M 1999 Ant Colony Optimization A New Meta Heuristic', 'https://www.cs.yale.edu/homes/lans/readings/routing/dorigo-ants-1999.pdf'),
     ('[2] Eclipse SUMO Change Lane State', 'https://sumo.dlr.de/docs/TraCI/Change_Lane_State.html'),
     ('[3] Eclipse SUMO TripInfo Output', 'https://sumo.dlr.de/docs/Simulation/Output/TripInfo.html'),
     ('[4] Eclipse SUMO Why Vehicles are teleporting', 'https://sumo.dlr.de/docs/Simulation/Why_Vehicles_are_teleporting.html'),
+    ('[5] Eclipse SUMO Change Vehicle State', 'https://sumo.dlr.de/docs/TraCI/Change_Vehicle_State.html'),
 ]
 for label, url in references:
     para = p('')

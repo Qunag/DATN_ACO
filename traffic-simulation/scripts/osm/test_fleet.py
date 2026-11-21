@@ -4,6 +4,7 @@ import subprocess
 import unittest
 import csv
 import gzip
+import json
 import tempfile
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -11,7 +12,7 @@ from pathlib import Path
 sys.path.append(str(Path(os.environ["SUMO_HOME"]) / "tools"))
 import sumolib
 
-from scripts.osm.fleet import AdaptiveTraffic, Approach, FleetPaths, _trip_summary, run_fleet, switch_probability
+from scripts.osm.fleet import AdaptiveTraffic, Approach, FleetPaths, _trip_summary, run_fleet
 
 
 class FleetTest(unittest.TestCase):
@@ -31,22 +32,31 @@ class FleetTest(unittest.TestCase):
             self.assertIn(self.net.getEdge(b), self.net.getEdge(a).getAllowedOutgoing("passenger"))
         self.assertIsNone(self.paths.alternative(("A2B",)))
 
-    def test_switch_requires_a_material_gain_and_leaves_a_share_on_the_original(self):
-        self.assertEqual(switch_probability(200, 210), 0)
-        self.assertEqual(switch_probability(200, 190), 0)
-        self.assertEqual(switch_probability(1000, 925), 0)
-        self.assertLess(0, switch_probability(200, 140))
-        self.assertLess(switch_probability(200, 140), 1)
+    def test_faster_routes_are_preferred_but_slower_routes_still_get_a_share(self):
+        from scripts.osm.fleet import route_probabilities, switch_probability
+
+        fast, medium, slow = route_probabilities((100, 140, 250))
+        self.assertTrue(1 > fast > medium > slow > 0)
+        self.assertAlmostEqual(fast + medium + slow, 1)
+        self.assertGreater(route_probabilities((100, 100_000))[1], 0)
+        self.assertTrue(0 < switch_probability(200, 195) < .05)
+        self.assertTrue(.05 < switch_probability(200, 100) < 1)
 
     def test_new_costs_can_redirect_the_colony_and_respect_mandatory_edges(self):
-        route = ("A2B", "B2C", "C2F", "F2I")
+        route = ("A2D", "D2G", "G2H", "H2I", "I2F", "F2C")
         weights = {(a, b): self.paths.times[b] for a, bs in self.paths.outgoing.items() for b in bs}
-        weights["B2C", "C2F"] += 300
-        alternative = self.paths.live_alternative(route, weights, set())
-        self.assertEqual(alternative, ("A2B", "B2E", "E2F", "F2I"))
-        self.assertIsNone(self.paths.live_alternative(route, weights, {"B2C", "C2F"}))
-        self.assertIsNone(self.paths.live_alternative(("A2B",), weights, set()))
-        self.assertIsNone(self.paths.live_alternative(("A2B", "E2F", "F2I"), weights, set()))
+        weights["H2I", "I2F"] += 300
+        candidates = self.paths.live_candidates(route, weights, set())
+        self.assertEqual(candidates[0], route)
+        self.assertIn(("A2D", "D2E", "E2F", "F2C"), candidates)
+        self.assertIn(("A2D", "D2G", "G2H", "H2E", "E2F", "F2C"), candidates)
+        self.assertEqual(len(candidates), len(set(candidates)))
+        avoiding = self.paths.live_candidates(route, weights, set(), avoid={"D2E"})
+        self.assertGreater(len(avoiding), 1)
+        self.assertTrue(all("D2E" not in option for option in avoiding))
+        mandatory = {"G2H", "H2I"}
+        for option in self.paths.live_candidates(route, weights, mandatory):
+            self.assertEqual([e for e in option if e in mandatory], ["G2H", "H2I"])
 
     def test_snapshot_covers_the_network_and_accounts_for_recent_assignments(self):
         import traci
@@ -60,15 +70,52 @@ class FleetTest(unittest.TestCase):
             self.assertEqual(set(live.delay), set(self.paths.times))
             route = ("A2B", "B2E", "E2F", "F2I")
             turn = route[:2]
-            cost = live.turn_cost(self.paths, turn)
-            for _ in range(120):
-                live.assign(1, route)
-            self.assertGreater(live.turn_cost(self.paths, turn), cost)
+            cost = live.weights(self.paths)[turn]
+            for i in range(120):
+                live.assign(1, str(i), self.paths, route)
+            self.assertGreater(live.weights(self.paths)[turn], cost)
+            other = ("A2B", "B2C", "C2F", "F2I")
+            live.assign(2, "0", self.paths, other)
+            self.assertEqual(live.assigned[turn], 119)
+            self.assertEqual(live.assigned[other[:2]], 1)
+            self.assertEqual(live.weights(self.paths)[turn], live.turn_cost(self.paths, turn))
+            live.release("0")
+            self.assertEqual(live.assigned[other[:2]], 0)
             traci.simulationStep(121)
             live.refresh(121)
             self.assertEqual(live.assigned[turn], 0)
         finally:
             traci.close()
+
+    def test_fleet_can_change_a_route_mid_trip_with_the_same_destination(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            route = "A2D D2G G2H H2I I2F F2C"
+            (folder / "demand.xml").write_text(
+                f'<routes><vehicle id="target" depart="0"><route edges="{route}"/></vehicle></routes>',
+                encoding="utf-8")
+            cfg = folder / "case.sumocfg"
+            cfg.write_text(f'<configuration><input><net-file value="{self.net_file.as_posix()}"/>'
+                           '<route-files value="demand.xml"/></input></configuration>', encoding="utf-8")
+            run = run_fleet(cfg, None, False, None, "adaptive", 57, folder,
+                            incident=dict(edge="H2I", start=5, duration=600, speed_factor=.05),
+                            reroute_interval=30)
+            with (run / "adaptive" / "decisions.csv").open() as f:
+                decision, = csv.DictReader(f)
+            self.assertEqual(decision["vehicle"], "target")
+            self.assertEqual(decision["route"], route)
+            with (run / "adaptive" / "reroutes.csv").open() as f:
+                changed = [r for r in csv.DictReader(f) if r["action"] == "rerouted"]
+            change = changed[0]
+            self.assertEqual(change["vehicle"], "target")
+            self.assertGreater(float(change["time_s"]), 5)
+            self.assertNotIn("H2I", change["route"].split())
+            self.assertEqual(change["route"].split()[-1], "F2C")
+            self.assertAlmostEqual(sum(o["probability"] for o in json.loads(change["options"])), 1)
+            with (run / "summary.csv").open() as f:
+                summary, = csv.DictReader(f)
+            self.assertEqual(summary["arrived_without_teleport"], "1")
+            self.assertEqual(int(summary["rerouted_en_route"]), len(changed))
 
     def test_discharge_and_reservations_change_delay_without_counting_a_car_twice(self):
         approach = Approach(lanes=1)

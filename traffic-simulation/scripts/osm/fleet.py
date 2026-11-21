@@ -2,10 +2,11 @@
 import csv
 import gzip
 import heapq
+import json
 import math
 import random
 import xml.etree.ElementTree as ET
-from collections import Counter, defaultdict, deque
+from collections import Counter, OrderedDict, defaultdict
 from contextlib import nullcontext
 from datetime import datetime
 from functools import lru_cache
@@ -73,7 +74,7 @@ class FleetPaths:
         self._free_tree = lru_cache(maxsize=256)(self._to_destination)
         self.alternative = lru_cache(maxsize=16384)(self.alternative)
 
-    def _to_destination(self, end, weights=None):
+    def _to_destination(self, end, weights=None, avoid=frozenset()):
         remaining, successor = {end: 0.0}, {}
         heap = [(0.0, end)]
         while heap:
@@ -81,6 +82,8 @@ class FleetPaths:
             if cost != remaining[b]:
                 continue
             for a in self.incoming[b]:
+                if a in avoid:
+                    continue
                 new = cost + (self.times[b] if weights is None else weights[a, b])
                 if new < remaining.get(a, math.inf):
                     remaining[a], successor[a] = new, b
@@ -88,26 +91,28 @@ class FleetPaths:
         return remaining, successor
 
     def alternative(self, original):
-        return self._alternative(original, None, set())
+        return next(iter(self._alternatives(original, None, set())), None)
 
     def permits(self, route):
         return bool(route) and route[0] in self.times and all(t in self.headway for t in zip(route, route[1:]))
 
-    def live_alternative(self, original, weights, mandatory):
+    def live_candidates(self, original, weights, mandatory, avoid=frozenset()):
         if not self.permits(original):
-            return None
-        return self._alternative(original, weights, mandatory)
+            return (original,)
+        return (original, *self._alternatives(original, weights, mandatory, avoid))
 
-    def _alternative(self, original, weights, mandatory):
+    def _alternatives(self, original, weights, mandatory, avoid=frozenset()):
         if len(original) < 2 or any(e not in self.times for e in original):
-            return None
+            return ()
         end = original[-1]
-        remaining, successor = self._free_tree(end) if weights is None else self._to_destination(end, weights)
+        if end in avoid:
+            return ()
+        remaining, successor = self._free_tree(end) if weights is None else self._to_destination(end, weights, avoid)
         limit = 1.30 * sum(self.times[e] for e in original) + 15
         original_turns = set(zip(original, original[1:]))
         required = [e for e in original if e in mandatory]
         if set(required) != mandatory:
-            return None
+            return ()
         corridors = []
         prefix_cost = 0.0
         for i, (a, following) in enumerate(zip(original, original[1:])):
@@ -121,7 +126,7 @@ class FleetPaths:
                 while route[-1] != end:
                     route.append(successor[route[-1]])
                 turns = set(zip(route, route[1:]))
-                if len(set(route)) != len(route) or (turns - original_turns) & self.turnarounds:
+                if len(set(route)) != len(route) or avoid.intersection(route) or (turns - original_turns) & self.turnarounds:
                     continue
                 if weights is not None and sum(self.times[e] for e in route) > limit:
                     continue
@@ -129,30 +134,37 @@ class FleetPaths:
                     continue
                 corridors.append(tuple(route))
         if not corridors:
-            return None
+            return ()
         common = set(original)
         if weights is None:
             corridors.sort(key=lambda r: sum(self.times[e] * (1.25 if e in common else 1) for e in r))
         else:
             corridors.sort(key=lambda r: sum(weights[t] for t in zip(r, r[1:])))
-        finalists = corridors[:3]
+        finalists = list(dict.fromkeys(corridors))[:3]
         graph = _Corridor(finalists, self.times, self.coords, common, weights)
         colony = OSMAntColonyOptimizer(graph, n_ants=4, n_iterations=3, seed_with_dijkstra=False,
                                        rng=random.Random(repr(original)))
         path, _ = colony.solve(original[0], end, max_steps=len(graph.nodes))
         if not path or tuple(path) == original or sum(self.times[e] for e in path) > limit:
-            return finalists[0]
+            return finalists
         if mandatory and [e for e in path if e in mandatory] != required:
-            return finalists[0]
-        if weights is not None and graph.compute_path_cost(path, None) > graph.compute_path_cost(finalists[0], None):
-            return finalists[0]
-        return tuple(path)
+            return finalists
+        options = list(dict.fromkeys((tuple(path), *finalists)))
+        if weights is not None:
+            options.sort(key=lambda r: graph.compute_path_cost(r, None))
+        return options[:3]
+
+
+def route_probabilities(costs):
+    best = min(costs)
+    weights = [math.exp((best - cost) / 30) for cost in costs]
+    total = sum(weights)
+    return [.999 * weight / total + .001 / len(weights) for weight in weights]
 
 
 def switch_probability(original_s, alternative_s):
-    margin = max(15.0, .10 * original_s)
-    gain = max(0.0, original_s - alternative_s - margin)
-    return .85 * gain / (gain + 30.0)
+    gain = max(0.0, original_s - alternative_s - max(15.0, .10 * original_s))
+    return max(.01, .85 * gain / (gain + 30.0))
 
 
 class Approach:
@@ -254,7 +266,7 @@ class Traffic:
 
 
 class AdaptiveTraffic:
-    """Live costs for legal turns, shared by all departures in one simulation."""
+    """Live costs for legal turns, shared by all route decisions."""
 
     window = 120.0
 
@@ -266,14 +278,16 @@ class AdaptiveTraffic:
         self.edges = {e.getID(): e for e in net.getEdges()}
         self.delay, self.frames = {}, {}
         self.last_sample = -math.inf
-        self.history, self.assigned = deque(), Counter()
+        self.reservations, self.assigned = OrderedDict(), Counter()
 
     def refresh(self, now):
         import traci.constants as tc
 
-        while self.history and self.history[0][0] <= now - self.window:
-            _, turns = self.history.popleft()
-            self.assigned.subtract(turns)
+        while self.reservations:
+            vehicle = next(iter(self.reservations))
+            if self.reservations[vehicle][0] > now - self.window:
+                break
+            self.release(vehicle)
         if now - self.last_sample < 30:
             return
         gain = 1 - math.exp(-(now - self.last_sample) / 60)
@@ -310,10 +324,31 @@ class AdaptiveTraffic:
     def quote(self, paths, route):
         return paths.times[route[0]] + sum(self.turn_cost(paths, t) for t in zip(route, route[1:]))
 
-    def assign(self, now, route):
-        turns = tuple(zip(route, route[1:]))
-        self.history.append((now, turns))
-        self.assigned.update(turns)
+    def release(self, vehicle):
+        if vehicle in self.reservations:
+            _, turns = self.reservations.pop(vehicle)
+            self._update_load(turns, -1)
+
+    def assign(self, now, vehicle, paths, route):
+        self.release(vehicle)
+        if not paths.permits(route):
+            return
+        turns = []
+        elapsed = paths.times[route[0]]
+        for turn in zip(route, route[1:]):
+            if elapsed > self.window:
+                break
+            turns.append(turn)
+            elapsed += self.turn_cost(paths, turn)
+        self.reservations[vehicle] = now, tuple(turns)
+        self._update_load(turns, 1)
+
+    def _update_load(self, turns, delta):
+        for turn in turns:
+            self.assigned[turn] += delta
+            for paths, weights in self.frames.items():
+                if turn in weights:
+                    weights[turn] = self.turn_cost(paths, turn)
 
 
 def _trip_summary(xml, decisions, arrived_ids, drained, teleported):
@@ -358,13 +393,39 @@ def _trip_summary(xml, decisions, arrived_ids, drained, teleported):
                 p95_s=round(times[math.ceil(.95*n)-1], 2) if n else ""), requests
 
 
-def run_policy(conn, net, graphs, out, policy, seed, duration, incident=None, show=False):
+def _apply_route(conn, vehicle, current, selected, show):
+    if selected == current:
+        return current, "kept"
+    try:
+        conn.vehicle.setRoute(vehicle, selected)
+    except conn.exceptions.TraCIException:
+        return current, "rejected_by_sumo"
+    if show:
+        conn.vehicle.setColor(vehicle, (0, 220, 255, 255))
+    return selected, "rerouted"
+
+
+def _choose_route(conn, vehicle, candidates, costs, rng, show):
+    suggested = route_probabilities(costs)
+    adoption = switch_probability(costs[0], min(costs[1:]))
+    probabilities = [p * adoption for p in suggested]
+    probabilities[0] += 1 - adoption
+    selected, = rng.choices(candidates, weights=probabilities)
+    chosen, action = _apply_route(conn, vehicle, candidates[0], selected, show)
+    options = json.dumps([dict(edges=route, estimated_s=round(cost, 3), recommendation_probability=r,
+                               probability=p) for route, cost, r, p in zip(candidates, costs, suggested, probabilities)])
+    return chosen, action, sum(probabilities[1:]), options
+
+
+def run_policy(conn, net, graphs, out, policy, seed, duration, incident=None, show=False, reroute_interval=60):
     import traci.constants as tc
 
     starts, arrivals, teleported = {}, set(), set()
-    actions = Counter()
+    actions, en_route = Counter(), Counter()
+    eligible = {}
     sim = conn.simulation
     now = start = sim.getTime()
+    next_review = now + reroute_interval
     loaded = set(sim.getLoadedIDList())
     teleports = collisions = choices = 0
     drained = False
@@ -377,6 +438,8 @@ def run_policy(conn, net, graphs, out, policy, seed, duration, incident=None, sh
         (out / "decisions.csv").open("w", encoding="utf-8", newline="") as log,
         (out / "cycles.csv").open("w", encoding="utf-8", newline="") as cycles,
         (out / "teleports.csv").open("w", encoding="utf-8", newline="") as events,
+        ((out / "reroutes.csv").open("w", encoding="utf-8", newline="")
+         if policy == "adaptive" else nullcontext()) as review_file,
         ((out / "incidents.csv").open("w", encoding="utf-8", newline="")
          if incident else nullcontext()) as incident_file,
     ):
@@ -387,7 +450,10 @@ def run_policy(conn, net, graphs, out, policy, seed, duration, incident=None, sh
             incident_rows = csv.writer(incident_file)
             incident_rows.writerow(incident.log_fields)
         rows.writerow(("time_s", "vehicle", "class", "origin", "destination", "action",
-                       "candidates", "original_s", "alternative_s", "p_alternative"))
+                       "candidates", "original_s", "alternative_s", "p_alternative", "route", "options"))
+        if review_file:
+            reviews = csv.writer(review_file)
+            reviews.writerow(("time_s", "vehicle", "edge", "destination", "action", "route", "options"))
         cycle_rows.writerow(("signal", "edge", "from_s", "to_s", "peak_queue", "crossings", "service_veh_per_s"))
         traffic = Traffic(conn, net, cycle_rows, now)
         adaptive = AdaptiveTraffic(conn, net, traffic.approaches) if policy == "adaptive" else None
@@ -404,11 +470,17 @@ def run_policy(conn, net, graphs, out, policy, seed, duration, incident=None, sh
             teleports += len(jumps)
             event_rows.writerows((now, v) for v in jumps)
             collisions += s[tc.VAR_COLLIDING_VEHICLES_NUMBER]
-            traffic.observe(now, arrived.union(jumps))
-            if adaptive and s[tc.VAR_DEPARTED_VEHICLES_IDS]:
-                adaptive.refresh(now)
-            for v in sorted(s[tc.VAR_DEPARTED_VEHICLES_IDS]):
-                # A departure is the decision point. A one-step subscription gets its requirements in one call.
+            excluded = arrived.union(jumps)
+            traffic.observe(now, excluded)
+            departed = s[tc.VAR_DEPARTED_VEHICLES_IDS]
+            review = adaptive is not None and now >= next_review
+            if adaptive:
+                for v in excluded:
+                    eligible.pop(v, None)
+                    adaptive.release(v)
+                if departed or review:
+                    adaptive.refresh(now)
+            for v in sorted(departed):
                 conn.vehicle.subscribe(v, fields, end=now, parameters={tc.VAR_NEXT_STOPS2: ("i", 0)})
                 data = conn.vehicle.getSubscriptionResults(v)
                 original = tuple(data[tc.VAR_EDGES])
@@ -421,49 +493,92 @@ def run_policy(conn, net, graphs, out, policy, seed, duration, incident=None, sh
                 if (vclass, top) not in graphs:
                     graphs[vclass, top] = FleetPaths(net, vclass, top)
                 paths = graphs[vclass, top]
-                alt = None
+                candidates = (original,)
                 action = "original" if policy == "original" else "one_route"
                 if data[tc.VAR_LINE] or data[tc.VAR_ROAD_ID] != original[0]:
                     action = "scheduled_or_internal"
                 elif policy != "original":
                     must = set(data[tc.VAR_VIA]) | {stop.lane.rsplit("_", 1)[0] for stop in data[tc.VAR_NEXT_STOPS2]}
-                    alt = (paths.live_alternative(original, adaptive.weights(paths), must) if adaptive
-                           else paths.alternative(original))
-                    if must and (not must.issubset(original) or not alt or
-                                 [e for e in alt if e in must] != [e for e in original if e in must]):
-                        action, alt = "mandatory_route", None
-                base = alt_cost = p = ""
+                    if adaptive:
+                        candidates = paths.live_candidates(original, adaptive.weights(paths), must)
+                        if not must and len(original) > 2 and v not in excluded:
+                            eligible[v] = now, frozenset()
+                    else:
+                        alt = paths.alternative(original)
+                        if alt and [e for e in alt if e in must] == [e for e in original if e in must] and must.issubset(original):
+                            candidates = original, alt
+                    if must and len(candidates) == 1:
+                        action = "mandatory_route"
+                base = alt_cost = p = options = ""
                 reserves = {}
+                chosen = original
                 if adaptive and paths.permits(original):
-                    base = adaptive.quote(paths, original)
+                    costs = [adaptive.quote(paths, route) for route in candidates]
+                    base = costs[0]
+                    if len(candidates) > 1:
+                        alt_cost = min(costs[1:])
+                        chosen, action, p, options = _choose_route(
+                            conn, v, candidates, costs, random.Random(f"{seed}/{v}/departure"), show)
+                    if v not in excluded:
+                        adaptive.assign(now, v, paths, chosen)
                 elif not adaptive and policy != "original" and all(e in paths.times for e in original):
                     base, reserves = traffic.evaluate(original, paths, now, policy)
-                chosen = original
-                if alt and base != "":
-                    alt_reserves = {}
-                    if adaptive:
-                        alt_cost = adaptive.quote(paths, alt)
-                        p = switch_probability(base, alt_cost)
-                    else:
+                    if len(candidates) > 1:
+                        alt = candidates[1]
                         alt_cost, alt_reserves = traffic.evaluate(alt, paths, now, policy)
                         p = .5 if policy == "equal" else 1 / (1 + math.exp(max(-700, min(700, (alt_cost-base)/30))))
-                    choices += 1
-                    action = "kept"
-                    if random.Random(f"{seed}/{v}").random() < p:
-                        try:
-                            conn.vehicle.setRoute(v, alt)
-                        except conn.exceptions.TraCIException:
-                            action = "rejected_by_sumo"
-                        else:
-                            action, reserves, chosen = "rerouted", alt_reserves, alt
-                            if show:
-                                conn.vehicle.setColor(v, (0, 220, 255, 255))
-                if adaptive:
-                    adaptive.assign(now, chosen)
+                        selected = alt if random.Random(f"{seed}/{v}").random() < p else original
+                        chosen, action = _apply_route(conn, v, original, selected, show)
+                        if action == "rerouted":
+                            reserves = alt_reserves
+                choices += len(candidates) > 1 and base != ""
                 for edge, eta in reserves.items():
                     traffic.approaches[edge].pending[v] = eta
                 actions[action] += 1
-                rows.writerow((now, v, vclass, *starts[v], action, 2 if alt else 1, base, alt_cost, p))
+                rows.writerow((now, v, vclass, *starts[v], action, len(candidates), base, alt_cost, p,
+                               " ".join(chosen), options))
+            if review:
+                next_review = now + reroute_interval
+                for v in sorted(eligible.keys() & set(conn.vehicle.getIDList())):
+                    last, previous_edges = eligible[v]
+                    if now - last < reroute_interval:
+                        continue
+                    conn.vehicle.subscribe(v, fields, end=now, parameters={tc.VAR_NEXT_STOPS2: ("i", 0)})
+                    data = conn.vehicle.getSubscriptionResults(v)
+                    edges, index = data[tc.VAR_EDGES], data[tc.VAR_ROUTE_INDEX]
+                    remaining = tuple(edges[index:]) if index >= 0 else ()
+                    if (not remaining or data[tc.VAR_ROAD_ID] != remaining[0] or
+                            data[tc.VAR_LINE] or data[tc.VAR_VIA] or data[tc.VAR_NEXT_STOPS2]):
+                        continue
+                    paths = graphs[data[tc.VAR_VEHICLECLASS], data[tc.VAR_MAXSPEED]]
+                    if not paths.permits(remaining):
+                        continue
+                    adaptive.release(v)
+                    if len(remaining) < 3:
+                        adaptive.assign(now, v, paths, remaining)
+                        continue
+                    passed = previous_edges.union(edges[:index+1])
+                    base = adaptive.quote(paths, remaining)
+                    limit = base - max(15, .10 * base)
+                    candidates, costs = [remaining], [base]
+                    # Keep the immediate turn, so a late decision cannot require a new approach lane.
+                    alternatives = paths.live_candidates(remaining[1:], adaptive.weights(paths), set(), avoid=passed)
+                    for tail in alternatives[1:]:
+                        route = (remaining[0], *tail)
+                        cost = adaptive.quote(paths, route)
+                        if cost <= limit:
+                            candidates.append(route)
+                            costs.append(cost)
+                    if len(candidates) == 1:
+                        adaptive.assign(now, v, paths, remaining)
+                        continue
+                    chosen, action, _, options = _choose_route(
+                        conn, v, candidates, costs, random.Random(f"{seed}/{v}/{now}"), show)
+                    en_route[action] += 1
+                    if action == "rerouted":
+                        eligible[v] = now, passed
+                    adaptive.assign(now, v, paths, chosen)
+                    reviews.writerow((now, v, remaining[0], remaining[-1], action, " ".join(chosen), options))
             if not s[tc.VAR_MIN_EXPECTED_VEHICLES]:
                 drained = True
                 break
@@ -471,17 +586,21 @@ def run_policy(conn, net, graphs, out, policy, seed, duration, incident=None, sh
         raise ValueError(f"Fleet coverage: {len(loaded)} vehicles loaded, {len(starts)} considered")
     return starts, arrivals, drained, teleported, dict(
         loaded=len(loaded), with_alternative=choices, rerouted=actions["rerouted"],
-        rejected=actions["rejected_by_sumo"], teleports=teleports, colliding_vehicle_events=collisions, end_s=now)
+        rejected=actions["rejected_by_sumo"], rerouted_en_route=en_route["rerouted"],
+        rejected_en_route=en_route["rejected_by_sumo"], teleports=teleports,
+        colliding_vehicle_events=collisions, end_s=now)
 
 
 def run_fleet(cfg_file, net_file, gui, duration, policy, seed, output_dir, incident=None,
-              demand_scale=1, gui_delay=0, pause_at=None):
+              demand_scale=1, gui_delay=0, pause_at=None, reroute_interval=60):
     if not math.isfinite(demand_scale) or demand_scale <= 0:
         raise ValueError("Demand scale must be finite and positive")
     if not math.isfinite(gui_delay) or gui_delay < 0:
         raise ValueError("GUI delay must be finite and non-negative")
     if pause_at is not None and (not math.isfinite(pause_at) or pause_at < 0):
         raise ValueError("GUI pause time must be finite and non-negative")
+    if not math.isfinite(reroute_interval) or reroute_interval <= 0:
+        raise ValueError("Reroute interval must be finite and positive")
     import sumolib
     import traci
 
@@ -531,7 +650,7 @@ def run_fleet(cfg_file, net_file, gui, duration, policy, seed, output_dir, incid
             if gui:
                 traci.gui.setSchema(traci.gui.getIDList()[0], "standard")
             decisions, arrivals, drained, teleported, details = run_policy(
-                traci, network, graphs, out, name, seed, duration, event, show=gui)
+                traci, network, graphs, out, name, seed, duration, event, show=gui, reroute_interval=reroute_interval)
             details["demand_scale"] = demand_scale
             if event:
                 details.update(event.details())
