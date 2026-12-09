@@ -1,0 +1,27 @@
+{
+  "origin": "137",
+  "destination": "209",
+  "policy": "adaptive",
+  "count": 100,
+  "departure_window_s": 300.0,
+  "seed": 51,
+  "speed": 20.0,
+  "incidents": [
+    {
+      "id": "4d8b1536a591",
+      "edge_id": "122",
+      "start_s": 0.0,
+      "duration_s": 1800.0,
+      "speed_factor": 0.1,
+      "cancelled": false
+    },
+    {
+      "id": "2713595635e4",
+      "edge_id": "194",
+      "start_s": 5.0,
+      "duration_s": 600.0,
+      "speed_factor": 0.4,
+      "cancelled": false
+    }
+  ]
+}

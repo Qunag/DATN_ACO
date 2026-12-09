@@ -1,0 +1,9 @@
+***Starting server on port 55439 ***
+Loading net-file from 'D:\study\DATN\traffic-simulation\scenarios\sumo-scenarios\bologna\acosta\acosta_buslanes.net.xml' ... done (31ms).
+Loading additional-files from 'D:\study\DATN\traffic-simulation\scenarios\sumo-scenarios\bologna\acosta\acosta_tls.add.xml' ... done (1ms).
+Loading additional-files from 'D:\study\DATN\traffic-simulation\scenarios\sumo-scenarios\bologna\acosta\acosta_bus_stops.add.xml' ... done (1ms).
+Loading route-files from 'D:\study\DATN\traffic-simulation\output\bologna\app\20261122-000225-6971d462\demand.rou.xml' ... done (24ms).
+Loading done.
+Simulation version 1.27.1 started with time: 0.00.
+Simulation ended at time: 825.00.
+Reason: TraCI requested termination.

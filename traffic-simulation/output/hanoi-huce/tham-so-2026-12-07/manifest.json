@@ -1,0 +1,109 @@
+{
+  "sumo": "Eclipse SUMO sumo 1.27.1",
+  "seeds": [
+    51,
+    52,
+    53
+  ],
+  "horizon_s": 3600,
+  "demand_end_s": 1800,
+  "requested_per_run": 1500,
+  "inputs": {
+    "configuration": {
+      "path": "scenarios/hanoi-huce/hanoi.sumocfg",
+      "sha256": "659c1d0ca7e26f0ff4dc57ebf96baa8a5a9110e26b5292e7247457c0bccc203c"
+    },
+    "network": {
+      "path": "scenarios/hanoi-huce/hanoi.net.xml.gz",
+      "sha256": "e82928a03e853361aa5640e3ea9ebaf3a0dd756f4a0727d41b23d7ab4337ea1e"
+    },
+    "routes": {
+      "path": "scenarios/hanoi-huce/hanoi.rou.xml.gz",
+      "sha256": "c28463ca65b5dc9d1688d225b93e794601d5f511af0d56ecc17c95ee8c149d75"
+    }
+  },
+  "variants": [
+    {
+      "name": "fixed",
+      "policy": "original",
+      "scoring": null
+    },
+    {
+      "name": "logit",
+      "policy": "adaptive",
+      "scoring": null
+    },
+    {
+      "name": "linear_1",
+      "policy": "adaptive",
+      "scoring": {
+        "ratio": 1,
+        "exponent": 1.0
+      }
+    },
+    {
+      "name": "linear_1_5",
+      "policy": "adaptive",
+      "scoring": {
+        "ratio": 1.5,
+        "exponent": 1.0
+      }
+    },
+    {
+      "name": "linear_2",
+      "policy": "adaptive",
+      "scoring": {
+        "ratio": 2,
+        "exponent": 1.0
+      }
+    },
+    {
+      "name": "linear_3",
+      "policy": "adaptive",
+      "scoring": {
+        "ratio": 3,
+        "exponent": 1.0
+      }
+    },
+    {
+      "name": "linear_4",
+      "policy": "adaptive",
+      "scoring": {
+        "ratio": 4,
+        "exponent": 1.0
+      }
+    },
+    {
+      "name": "linear_6",
+      "policy": "adaptive",
+      "scoring": {
+        "ratio": 6,
+        "exponent": 1.0
+      }
+    },
+    {
+      "name": "linear_8",
+      "policy": "adaptive",
+      "scoring": {
+        "ratio": 8,
+        "exponent": 1.0
+      }
+    },
+    {
+      "name": "sqrt_4",
+      "policy": "adaptive",
+      "scoring": {
+        "ratio": 4,
+        "exponent": 0.5
+      }
+    },
+    {
+      "name": "square_4",
+      "policy": "adaptive",
+      "scoring": {
+        "ratio": 4,
+        "exponent": 2
+      }
+    }
+  ]
+}

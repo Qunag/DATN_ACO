@@ -1,7 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import 'services/api_service.dart';
-import 'views/map_screen.dart';
+import 'views/bologna_screen.dart';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
@@ -37,7 +37,7 @@ class ItsNavigationApp extends StatelessWidget {
           foregroundColor: Colors.white,
         ),
       ),
-      home: const MapScreen(),
+      home: const BolognaScreen(),
     );
   }
 }

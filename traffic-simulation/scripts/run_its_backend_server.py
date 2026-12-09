@@ -51,6 +51,9 @@ from flask import Flask, jsonify, request, send_from_directory
 import logging
 
 app = Flask(__name__, static_folder=str(WEB_DIR), static_url_path="")
+from scripts.bologna_api import create_bologna_blueprint
+
+app.register_blueprint(create_bologna_blueprint())
 log = logging.getLogger('werkzeug')
 log.setLevel(logging.ERROR)
 

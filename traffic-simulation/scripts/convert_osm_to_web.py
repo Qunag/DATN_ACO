@@ -22,9 +22,9 @@ NET_FILE = PROJECT_DIR / "osm" / "map2.net.xml"
 OUTPUT_DIR = PROJECT_DIR / "web" / "data"
 OUTPUT_JSON = OUTPUT_DIR / "osm_network.json"
 
-def utm48_to_latlon(easting: float, northing: float) -> tuple:
+def utm48_to_latlon(easting: float, northing: float, central_meridian: float = 105.0) -> tuple:
     """
-    Chuyển đổi tọa độ UTM Zone 48N (WGS84) sang Vĩ độ (Lat) và Kinh độ (Lon) chuẩn WGS84.
+    Chuyển tọa độ UTM Bắc WGS84 sang vĩ độ/kinh độ theo kinh tuyến trục đã cho.
     Độ chính xác milimet.
     """
     a = 6378137.0
@@ -59,7 +59,7 @@ def utm48_to_latlon(easting: float, northing: float) -> tuple:
         D**2/2.0 - (5.0 + 3.0*T1 + 10.0*C1 - 4.0*C1**2 - 9.0*ep2)*(D**4)/24.0 +
         (61.0 + 90.0*T1 + 298.0*C1 + 45.0*T1**2 - 252.0*ep2 - 3.0*C1**2)*(D**6)/720.0
     )
-    lon0 = math.radians(105.0) # Kinh tuyến trục Zone 48
+    lon0 = math.radians(central_meridian)
     lon = lon0 + (
         D - (1.0 + 2.0*T1 + C1)*(D**3)/6.0 +
         (5.0 - 2.0*C1 + 28.0*T1 - 3.0*C1**2 + 8.0*ep2 + 24.0*T1**2)*(D**5)/120.0

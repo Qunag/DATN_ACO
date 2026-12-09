@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<configuration>
+    <input>
+        <osm-files value="hanoi.osm.xml.gz"/>
+    </input>
+    <output>
+        <output-file value="hanoi.net.xml.gz"/>
+        <output.street-names value="true"/>
+    </output>
+    <processing>
+        <geometry.remove value="true"/>
+        <roundabouts.guess value="true"/>
+        <junctions.join value="true"/>
+        <no-turnarounds.tls value="true"/>
+    </processing>
+    <tls_building>
+        <!-- Restore the controls indicated by OSM stop-line tags at Kim Lien, Nga Tu Vong and Dai La. -->
+        <tls.set value="cluster_14074976841_1755146742_1755146759_1755146784_#1more,cluster_5689263056_8432307741,cluster_5689263057_5689263058,5662889815,9878572066,9878572075,642960782"/>
+        <tls.guess-signals value="true"/>
+        <tls.discard-simple value="true"/>
+        <tls.join value="true"/>
+    </tls_building>
+    <edge_removal>
+        <keep-edges.by-vclass value="passenger"/>
+        <keep-edges.in-geo-boundary value="105.8240,20.9853,105.8625,21.0256"/>
+        <keep-edges.components value="1"/>
+    </edge_removal>
+</configuration>
