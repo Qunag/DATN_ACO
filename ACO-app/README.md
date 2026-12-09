@@ -1,5 +1,7 @@
 # ACO-app: Ứng Dụng Điều Hướng Giao Thông Thông Minh (ITS) – Thuật Toán T-ACO & Google Maps
 
+> **Màn hình mặc định hiện tại:** mô phỏng SUMO trên Bologna với nhiều xe cùng điểm A–B, phân tuyến B6 và tai nạn theo đoạn đường. Hướng dẫn chạy mới nằm trong mục **Mô phỏng Bologna** bên dưới; các phần mô tả demo Hà Nội cũ là chức năng/kiến trúc trước đó.
+
 > **Đề tài Đồ án Tốt nghiệp:** Nghiên cứu và ứng dụng giải thuật Tối ưu hóa Đàn kiến (T-ACO) trong điều hướng giao thông đô thị thích nghi, tích hợp mô phỏng vi mô SUMO và nền tảng di động Flutter.
 
 Ứng dụng di động **ACO-app** (hỗ trợ Android, iOS, Web, Windows Desktop) cung cấp trải nghiệm điều hướng thời gian thực theo phong cách Google Maps, trực quan hóa khả năng tự thích ứng và phân luồng xác suất của thuật toán **T-ACO (Traffic Ant Colony Optimization)** khi xảy ra ùn tắc hoặc tai nạn đột xuất trên mạng lưới giao thông thực tế tại Hà Nội (hành lang: **Ngã Tư Sở ↔ Đại học Bách Khoa**).
@@ -58,6 +60,27 @@
 ---
 
 ## 🚀 3. HƯỚNG DẪN CÀI ĐẶT & CHẠY ỨNG DỤNG
+
+### Mô phỏng Bologna (màn hình mặc định)
+
+Yêu cầu SUMO được cài trên máy chạy backend. Mạng Bologna dùng submodule `traffic-simulation/scenarios/sumo-scenarios`; nếu checkout mới chưa có dữ liệu, khởi tạo submodule trước. Từ thư mục gốc dự án:
+
+```powershell
+cd traffic-simulation
+python scripts/run_its_backend_server.py --port 8050
+```
+
+Nếu `sumo` không nằm trong `PATH`, đặt `SUMO_HOME` tới thư mục cài SUMO. Sau đó mở terminal thứ hai:
+
+```powershell
+cd ACO-app
+flutter pub get
+flutter run -d chrome
+```
+
+Trong bản đồ Bologna, chạm chọn điểm A và B, nhập số xe (1–5.000), cửa sổ phát xe (0–3.600 giây), seed và tốc độ mô phỏng; `0` giây yêu cầu phát xe cùng thời điểm. Chọn `Adaptive B6`, `Giữ tuyến gốc` hoặc `So sánh hai chính sách`. Bấm một đoạn đường để xem chiều dài, số làn, tốc độ cơ sở và lưu lượng hiện tại; chọn mức tai nạn/thời điểm/thời lượng rồi lưu trước khi chạy, hoặc tạo tai nạn trực tiếp trong phiên đơn chính sách. Chế độ so sánh chạy cùng demand và chỉ nhận tai nạn đã lên lịch trước.
+
+Bản đồ hiển thị tuyến đang được xe sử dụng, số phân công ban đầu và hiện tại, trạng thái từng xe mẫu, quyết định gần nhất và chỉ số tổng kết. Khi nhập trên 350 xe, tối đa 350 xe được vẽ theo mẫu ổn định để tránh gửi/vẽ toàn bộ marker liên tục; bộ đếm backend vẫn tính toàn đội xe. Tệp demand, quyết định B6, sự cố, TripInfo và tổng kết được lưu dưới `traffic-simulation/output/bologna/app/<session-id>/`.
 
 ### Yêu Cầu Môi Trường (Prerequisites)
 1. **Flutter SDK:** Phiên bản `>= 3.0.0` ([Hướng dẫn cài đặt Flutter](https://docs.flutter.dev/get-started/install)).

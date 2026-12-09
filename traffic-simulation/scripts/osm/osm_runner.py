@@ -680,6 +680,10 @@ Ví dụ:
                         help="Giới hạn giây mô phỏng. Fleet mặc định chạy đến khi hết xe, chế độ cũ 600 giây.")
     parser.add_argument("--policy", choices=["adaptive", "queue", "original", "equal", "previous", "compare"],
                         default="adaptive", help="Cách phân luồng trong chế độ fleet (mặc định: adaptive)")
+    parser.add_argument("--score-ratio", type=float,
+                        help="Tỉ lệ điểm tuyến nhanh nhất / chậm nhất (>= 1) cho fleet adaptive")
+    parser.add_argument("--score-exponent", type=float,
+                        help="Số mũ điểm thời gian dự báo khi đặt --score-ratio (mặc định: 1)")
     parser.add_argument("--seed", type=int, default=51, help="Hạt giống SUMO và phân luồng cho fleet")
     parser.add_argument("--output-dir", help="Thư mục chứa các lượt fleet, mỗi lượt có thư mục riêng")
     parser.add_argument("--demand-scale", type=float, default=1,
@@ -721,7 +725,19 @@ Ví dụ:
                         help="Số cặp OD cho compare mode (mặc định: 3)")
     parser.add_argument("--adaptive-rho", action="store_true",
                         help="Bật pheromone thích nghi")
-    return parser.parse_args()
+    args = parser.parse_args()
+    args.scoring = None
+    if args.score_exponent is not None and args.score_ratio is None:
+        parser.error("--score-exponent phải đi cùng --score-ratio")
+    if args.score_ratio is not None:
+        if args.mode != "fleet" or args.policy not in ("adaptive", "compare"):
+            parser.error("--score-ratio chỉ áp dụng cho --mode fleet với --policy adaptive hoặc compare")
+        from scripts.osm.fleet import RouteScoring
+        try:
+            args.scoring = RouteScoring(args.score_ratio, 1 if args.score_exponent is None else args.score_exponent)
+        except ValueError as exc:
+            parser.error(str(exc))
+    return args
 
 
 if __name__ == "__main__":
@@ -755,7 +771,7 @@ if __name__ == "__main__":
         run_fleet(args.cfg or DEFAULT_CFG_FILE, args.net, not args.nogui, args.duration,
                   args.policy, args.seed, args.output_dir, incident=incident,
                   demand_scale=args.demand_scale, gui_delay=args.gui_delay, pause_at=args.pause_at,
-                  reroute_interval=args.reroute)
+                  reroute_interval=args.reroute, scoring=args.scoring)
     elif args.mode == "compare":
         run_compare(
             use_gui      = not args.nogui,

@@ -13,6 +13,58 @@ class ApiService extends ChangeNotifier {
     notifyListeners();
   }
 
+  Future<Map<String, dynamic>> _bolognaRequest(
+    String path, {
+    Map<String, dynamic>? body,
+  }) async {
+    final uri = Uri.parse('$_baseUrl/api/bologna/$path');
+    final response = body == null
+        ? await http.get(uri).timeout(const Duration(seconds: 10))
+        : await http
+              .post(
+                uri,
+                headers: {'Content-Type': 'application/json'},
+                body: json.encode(body),
+              )
+              .timeout(const Duration(seconds: 10));
+    final data = json.decode(utf8.decode(response.bodyBytes));
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      throw Exception(
+        data is Map
+            ? data['error'] ?? 'Yêu cầu Bologna thất bại.'
+            : 'Yêu cầu Bologna thất bại.',
+      );
+    }
+    return Map<String, dynamic>.from(data as Map);
+  }
+
+  Future<Map<String, dynamic>> fetchBolognaNetwork() =>
+      _bolognaRequest('network');
+
+  Future<Map<String, dynamic>> previewBolognaRoutes(
+    String origin,
+    String destination,
+  ) => _bolognaRequest(
+    'routes',
+    body: {'origin': origin, 'destination': destination},
+  );
+
+  Future<Map<String, dynamic>> fetchBolognaState() => _bolognaRequest('state');
+
+  Future<Map<String, dynamic>> startBolognaSimulation(
+    Map<String, dynamic> config,
+  ) => _bolognaRequest('start', body: config);
+
+  Future<Map<String, dynamic>> controlBolognaSimulation(String action) =>
+      _bolognaRequest('control', body: {'action': action});
+
+  Future<Map<String, dynamic>> addBolognaIncident(
+    Map<String, dynamic> incident,
+  ) => _bolognaRequest('incidents', body: incident);
+
+  Future<Map<String, dynamic>> clearBolognaIncident(String id) =>
+      _bolognaRequest('incidents/$id/clear', body: {});
+
   /// Lấy danh sách trạng thái đường (màu sắc) và các xe đang lưu thông theo kịch bản SUMO
   Future<Map<String, dynamic>> fetchLiveTraffic({String scenario = 'TH3'}) async {
     try {

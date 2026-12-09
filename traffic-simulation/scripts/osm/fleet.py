@@ -8,6 +8,7 @@ import random
 import xml.etree.ElementTree as ET
 from collections import Counter, OrderedDict, defaultdict
 from contextlib import nullcontext
+from dataclasses import dataclass
 from datetime import datetime
 from functools import lru_cache
 from pathlib import Path
@@ -155,8 +156,32 @@ class FleetPaths:
         return options[:3]
 
 
-def route_probabilities(costs):
+@dataclass(frozen=True)
+class RouteScoring:
+    """Relative ETA scores with a fixed ratio between the fastest and slowest routes."""
+
+    ratio: float
+    exponent: float = 1.0
+
+    def __post_init__(self):
+        if not math.isfinite(self.ratio) or self.ratio < 1:
+            raise ValueError("Score ratio must be finite and at least 1")
+        if not math.isfinite(self.exponent) or self.exponent <= 0:
+            raise ValueError("Score exponent must be finite and positive")
+
+
+def route_probabilities(costs, scoring=None):
     best = min(costs)
+    if scoring is not None:
+        worst = max(costs)
+        if worst == best:
+            return [1 / len(costs)] * len(costs)
+        # Divide each score by the ratio to keep even very large ratios summable.
+        floor = 1 / scoring.ratio
+        weights = [floor + (1 - floor) * ((worst - cost) / (worst - best)) ** scoring.exponent
+                   for cost in costs]
+        total = sum(weights)
+        return [weight / total for weight in weights]
     weights = [math.exp((best - cost) / 30) for cost in costs]
     total = sum(weights)
     return [.999 * weight / total + .001 / len(weights) for weight in weights]
@@ -405,8 +430,8 @@ def _apply_route(conn, vehicle, current, selected, show):
     return selected, "rerouted"
 
 
-def _choose_route(conn, vehicle, candidates, costs, rng, show):
-    suggested = route_probabilities(costs)
+def _choose_route(conn, vehicle, candidates, costs, rng, show, scoring):
+    suggested = route_probabilities(costs, scoring)
     adoption = switch_probability(costs[0], min(costs[1:]))
     probabilities = [p * adoption for p in suggested]
     probabilities[0] += 1 - adoption
@@ -417,7 +442,8 @@ def _choose_route(conn, vehicle, candidates, costs, rng, show):
     return chosen, action, sum(probabilities[1:]), options
 
 
-def run_policy(conn, net, graphs, out, policy, seed, duration, incident=None, show=False, reroute_interval=60):
+def run_policy(conn, net, graphs, out, policy, seed, duration, incident=None, show=False, reroute_interval=60,
+               observer=None, scoring=None):
     import traci.constants as tc
 
     starts, arrivals, teleported = {}, set(), set()
@@ -518,7 +544,7 @@ def run_policy(conn, net, graphs, out, policy, seed, duration, incident=None, sh
                     if len(candidates) > 1:
                         alt_cost = min(costs[1:])
                         chosen, action, p, options = _choose_route(
-                            conn, v, candidates, costs, random.Random(f"{seed}/{v}/departure"), show)
+                            conn, v, candidates, costs, random.Random(f"{seed}/{v}/departure"), show, scoring)
                     if v not in excluded:
                         adaptive.assign(now, v, paths, chosen)
                 elif not adaptive and policy != "original" and all(e in paths.times for e in original):
@@ -537,6 +563,8 @@ def run_policy(conn, net, graphs, out, policy, seed, duration, incident=None, sh
                 actions[action] += 1
                 rows.writerow((now, v, vclass, *starts[v], action, len(candidates), base, alt_cost, p,
                                " ".join(chosen), options))
+                if observer:
+                    observer.decision(v, now, original, chosen, action, options, "departure")
             if review:
                 next_review = now + reroute_interval
                 for v in sorted(eligible.keys() & set(conn.vehicle.getIDList())):
@@ -573,12 +601,21 @@ def run_policy(conn, net, graphs, out, policy, seed, duration, incident=None, sh
                         adaptive.assign(now, v, paths, remaining)
                         continue
                     chosen, action, _, options = _choose_route(
-                        conn, v, candidates, costs, random.Random(f"{seed}/{v}/{now}"), show)
+                        conn, v, candidates, costs, random.Random(f"{seed}/{v}/{now}"), show, scoring)
                     en_route[action] += 1
                     if action == "rerouted":
                         eligible[v] = now, passed
                     adaptive.assign(now, v, paths, chosen)
                     reviews.writerow((now, v, remaining[0], remaining[-1], action, " ".join(chosen), options))
+                    if observer:
+                        observer.decision(v, now, remaining, chosen, action, options, "en_route")
+            if observer and not observer.step(conn, now, dict(
+                    loaded=len(loaded), departed=len(starts), arrived=len(arrivals),
+                    rerouted=actions["rerouted"], rerouted_en_route=en_route["rerouted"],
+                    rejected=actions["rejected_by_sumo"] + en_route["rejected_by_sumo"],
+                    teleports=teleports, teleported_vehicles=len(teleported),
+                    colliding_vehicle_events=collisions)):
+                break
             if not s[tc.VAR_MIN_EXPECTED_VEHICLES]:
                 drained = True
                 break
@@ -592,7 +629,7 @@ def run_policy(conn, net, graphs, out, policy, seed, duration, incident=None, sh
 
 
 def run_fleet(cfg_file, net_file, gui, duration, policy, seed, output_dir, incident=None,
-              demand_scale=1, gui_delay=0, pause_at=None, reroute_interval=60):
+              demand_scale=1, gui_delay=0, pause_at=None, reroute_interval=60, scoring=None):
     if not math.isfinite(demand_scale) or demand_scale <= 0:
         raise ValueError("Demand scale must be finite and positive")
     if not math.isfinite(gui_delay) or gui_delay < 0:
@@ -601,6 +638,8 @@ def run_fleet(cfg_file, net_file, gui, duration, policy, seed, output_dir, incid
         raise ValueError("GUI pause time must be finite and non-negative")
     if not math.isfinite(reroute_interval) or reroute_interval <= 0:
         raise ValueError("Reroute interval must be finite and positive")
+    if scoring is not None and policy not in ("adaptive", "compare"):
+        raise ValueError("Route scores require adaptive or compare policy")
     import sumolib
     import traci
 
@@ -650,8 +689,12 @@ def run_fleet(cfg_file, net_file, gui, duration, policy, seed, output_dir, incid
             if gui:
                 traci.gui.setSchema(traci.gui.getIDList()[0], "standard")
             decisions, arrivals, drained, teleported, details = run_policy(
-                traci, network, graphs, out, name, seed, duration, event, show=gui, reroute_interval=reroute_interval)
+                traci, network, graphs, out, name, seed, duration, event, show=gui, reroute_interval=reroute_interval,
+                scoring=scoring)
             details["demand_scale"] = demand_scale
+            if scoring is not None:
+                details["score_ratio"] = scoring.ratio if name == "adaptive" else ""
+                details["score_exponent"] = scoring.exponent if name == "adaptive" else ""
             if event:
                 details.update(event.details())
         finally:

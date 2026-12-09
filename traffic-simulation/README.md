@@ -102,6 +102,38 @@ $env:SUMO_HOME = "C:\Program Files (x86)\Eclipse\Sumo"
 
 ## Hướng dẫn chạy
 
+### Thực nghiệm xác suất phân luồng quanh Đại học Xây dựng Hà Nội
+
+Kịch bản Hà Nội – HUCE dùng mạng SUMO trích từ OpenStreetMap, gồm các trục Giải Phóng, Đại Cồ Việt và Trần Đại Nghĩa. [Hồ sơ bản đồ](scenarios/hanoi-huce/hanoi-map.md)
+
+Chạy lệnh sau từ thư mục `traffic-simulation`.
+
+```powershell
+python -B -m scripts.experiments.hanoi_probabilities --cfg scenarios/hanoi-huce/hanoi.sumocfg --output-dir output/hanoi-huce/chay-lai --seeds 51 52 53 --jobs 4
+```
+
+Lệnh chạy 10 cấu hình xác suất và một đối chứng giữ tuyến gốc trên từng hạt giống. Tệp `runs.csv` ghi từng lượt, `comparison.csv` tổng hợp theo cấu hình và `manifest.json` ghi hạt giống, tham số và SHA-256 của đầu vào. Thư mục `raw/` giữ thống kê SUMO và nhật ký quyết định. [Báo cáo kết quả và phương pháp đối chứng](output/hanoi-huce/ket-qua.md)
+
+Lệnh sau mở cấu hình điểm 4:1 trong SUMO-GUI.
+
+```powershell
+python -B -m scripts.osm.osm_runner --mode fleet --cfg scenarios/hanoi-huce/hanoi.sumocfg --policy adaptive --seed 51 --score-ratio 4 --score-exponent 1 --duration 3600
+```
+
+### Mô phỏng tương tác Bologna cho Flutter
+
+Khởi tạo submodule mạng Bologna nếu checkout chưa có `scenarios/sumo-scenarios`, cài SUMO và đảm bảo `sumo` nằm trong `PATH` (hoặc đặt `SUMO_HOME`). Từ thư mục `traffic-simulation`, chạy backend:
+
+```powershell
+python scripts/run_its_backend_server.py --port 8050
+```
+
+Flutter mặc định mở màn hình Bologna và gọi API `/api/bologna`. Trên máy phát triển chạy `flutter run -d chrome` từ `ACO-app`; trên thiết bị thật, dùng biểu tượng ⚙️ trên màn hình để nhập địa chỉ LAN của máy backend.
+
+API hỗ trợ xem mạng/tuyến, đọc snapshot, bắt đầu phiên, pause/resume/stop và tạo/xóa tai nạn. Một backend chỉ chạy một phiên tại một thời điểm. Phiên đơn dùng B6 adaptive hoặc giữ tuyến gốc; chế độ compare chạy tuần tự original rồi adaptive với cùng demand, seed và lịch tai nạn. Xe cùng A–B được sinh đúng theo số lượng cấu hình; `departure_window_s=0` cho các xe cùng giờ khởi hành và SUMO tự xếp hàng khi không thể chèn cùng một bước. Giới hạn là 1–5.000 xe, cửa sổ 0–3.600 giây.
+
+Mỗi tai nạn tác động mọi làn của một đoạn đường một chiều hợp lệ, giảm giới hạn tốc độ theo preset (70%, 40%, 20%, 10%) và tự phục hồi khi hết thời lượng. Sự cố cùng đoạn không được chồng lấn. Trong compare chỉ nhận lịch cố định đã khai báo trước khi chạy. Kết quả ghi dưới `output/bologna/app/<session-id>/`, gồm `demand.rou.xml`, `config.json`, `summary.csv`, cùng `original/` hoặc `adaptive/` chứa `tripinfo.xml.gz`, `decisions.csv`, `reroutes.csv` (adaptive), `incident-plan.csv`, `interactive-incidents.csv` và log SUMO.
+
 ### Bước 1: Build mạng đường
 
 Chạy **một lần duy nhất** để tạo `network/intersection.net.xml`:

@@ -1,0 +1,35 @@
+{
+  "origin": "180",
+  "destination": "209",
+  "policy": "adaptive",
+  "count": 100,
+  "departure_window_s": 300.0,
+  "seed": 51,
+  "speed": 20.0,
+  "incidents": [
+    {
+      "id": "2ff5298000e3",
+      "edge_id": "181",
+      "start_s": 0.0,
+      "duration_s": 1200.0,
+      "speed_factor": 0.2,
+      "cancelled": false
+    },
+    {
+      "id": "51405ecc0754",
+      "edge_id": "194",
+      "start_s": 100.0,
+      "duration_s": 600.0,
+      "speed_factor": 0.4,
+      "cancelled": false
+    },
+    {
+      "id": "161fe6578082",
+      "edge_id": "34",
+      "start_s": 100.0,
+      "duration_s": 600.0,
+      "speed_factor": 0.4,
+      "cancelled": false
+    }
+  ]
+}

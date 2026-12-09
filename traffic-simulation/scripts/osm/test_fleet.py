@@ -42,6 +42,21 @@ class FleetTest(unittest.TestCase):
         self.assertTrue(0 < switch_probability(200, 195) < .05)
         self.assertTrue(.05 < switch_probability(200, 100) < 1)
 
+    def test_score_ratio_and_exponent_control_recommendations(self):
+        from scripts.osm.fleet import RouteScoring, route_probabilities
+
+        for ratio, expected in ((1, .5), (2, 2/3), (4, .8)):
+            fast, slow = route_probabilities((40, 100), RouteScoring(ratio))
+            self.assertAlmostEqual(fast, expected)
+            self.assertAlmostEqual(fast + slow, 1)
+        probabilities = route_probabilities((100, 40, 70), RouteScoring(4, 2))
+        for actual, expected in zip(probabilities, (4/27, 16/27, 7/27)):
+            self.assertAlmostEqual(actual, expected)
+        self.assertEqual(route_probabilities((60, 60), RouteScoring(4, 2)), [.5, .5])
+        for ratio, exponent in ((0, 1), (4, 0), (4, float('nan')), (float('inf'), 1)):
+            with self.assertRaises(ValueError):
+                RouteScoring(ratio, exponent)
+
     def test_new_costs_can_redirect_the_colony_and_respect_mandatory_edges(self):
         route = ("A2D", "D2G", "G2H", "H2I", "I2F", "F2C")
         weights = {(a, b): self.paths.times[b] for a, bs in self.paths.outgoing.items() for b in bs}

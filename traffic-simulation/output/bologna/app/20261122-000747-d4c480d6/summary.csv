@@ -1,0 +1,2 @@
+policy,requested,considered,finished_in_sumo,arrived,ended_by_teleport,arrived_without_teleport,teleported_vehicles,removed_other,unfinished,complete,total_s,mean_s,p95_s,loaded,with_alternative,rerouted,rejected,rerouted_en_route,rejected_en_route,teleports,colliding_vehicle_events,end_s
+adaptive,19,19,0,0,0,0,0,0,19,False,,,,100,19,0,0,0,0,0,0,55.0

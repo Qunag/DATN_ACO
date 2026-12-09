@@ -1,0 +1,2 @@
+event,time_s,edge,lane,before_mps,after_mps,incident_id
+start,111.0,79,79_0,13.89,2.7780000000000005,70753ff9e296
