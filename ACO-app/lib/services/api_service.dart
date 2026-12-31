@@ -13,6 +13,71 @@ class ApiService extends ChangeNotifier {
     notifyListeners();
   }
 
+  Future<Map<String, dynamic>> fetchHanoiHuceNetwork() async {
+    final response = await http
+        .get(Uri.parse('$_baseUrl/api/hanoi-huce/network'))
+        .timeout(const Duration(seconds: 30));
+    final data = json.decode(utf8.decode(response.bodyBytes));
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      throw Exception(data is Map ? data['message'] ?? 'Không tải được bản đồ Hà Nội.' : 'Không tải được bản đồ Hà Nội.');
+    }
+    return Map<String, dynamic>.from(data as Map);
+  }
+
+  Future<Map<String, dynamic>> fetchHanoiHuceState() =>
+      _hanoiRequest('state');
+
+  Future<Map<String, dynamic>> previewHanoiHuceRoutes(
+    String origin,
+    String destination,
+  ) => _hanoiRequest('routes', body: {
+    'origin': origin,
+    'destination': destination,
+  });
+
+  Future<Map<String, dynamic>> startHanoiHuceSimulation({
+    int count = 1500,
+    double departureWindowSeconds = 1800,
+    int seed = 51,
+    double speed = 20,
+    List<Map<String, dynamic>> incidents = const [],
+  }) =>
+      _hanoiRequest('start', body: {
+        'count': count,
+        'departure_window_s': departureWindowSeconds,
+        'seed': seed,
+        'speed': speed,
+        'duration': 3600,
+        'incidents': incidents,
+      });
+
+  Future<Map<String, dynamic>> controlHanoiHuceSimulation(String action) =>
+      _hanoiRequest('control', body: {'action': action});
+
+  Future<Map<String, dynamic>> addHanoiHuceIncident(
+    Map<String, dynamic> incident,
+  ) => _hanoiRequest('incidents', body: incident);
+
+  Future<Map<String, dynamic>> clearHanoiHuceIncident(String id) =>
+      _hanoiRequest('incidents/$id/clear', body: {});
+
+  Future<Map<String, dynamic>> _hanoiRequest(
+    String path, {
+    Map<String, dynamic>? body,
+  }) async {
+    final uri = Uri.parse('$_baseUrl/api/hanoi-huce/$path');
+    final response = body == null
+        ? await http.get(uri).timeout(const Duration(seconds: 10))
+        : await http
+              .post(uri, headers: {'Content-Type': 'application/json'}, body: json.encode(body))
+              .timeout(const Duration(seconds: 10));
+    final data = json.decode(utf8.decode(response.bodyBytes));
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      throw Exception(data is Map ? data['error'] ?? 'Lỗi mô phỏng Hà Nội.' : 'Lỗi mô phỏng Hà Nội.');
+    }
+    return Map<String, dynamic>.from(data as Map);
+  }
+
   Future<Map<String, dynamic>> _bolognaRequest(
     String path, {
     Map<String, dynamic>? body,

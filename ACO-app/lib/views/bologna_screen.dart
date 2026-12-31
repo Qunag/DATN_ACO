@@ -9,7 +9,9 @@ import 'package:provider/provider.dart';
 import '../services/api_service.dart';
 
 class BolognaScreen extends StatefulWidget {
-  const BolognaScreen({super.key});
+  const BolognaScreen({super.key, this.hanoiHuce = false});
+
+  final bool hanoiHuce;
 
   @override
   State<BolognaScreen> createState() => _BolognaScreenState();
@@ -17,6 +19,7 @@ class BolognaScreen extends StatefulWidget {
 
 class _BolognaScreenState extends State<BolognaScreen> {
   static const _bolognaCenter = LatLng(44.498, 11.337);
+  static const _hanoiCenter = LatLng(21.003304, 105.843209);
   final _mapController = MapController();
   final _count = TextEditingController(text: '100');
   final _window = TextEditingController(text: '300');
@@ -52,10 +55,12 @@ class _BolognaScreenState extends State<BolognaScreen> {
       _snapshot['metrics'] is Map ? _map(_snapshot['metrics']) : {};
   bool get _running =>
       _state == 'starting' || _state == 'running' || _state == 'paused';
+  LatLng get _mapCenter => widget.hanoiHuce ? _hanoiCenter : _bolognaCenter;
 
   @override
   void initState() {
     super.initState();
+    if (widget.hanoiHuce) _policy = 'original';
     _loadNetwork();
   }
 
@@ -73,10 +78,43 @@ class _BolognaScreenState extends State<BolognaScreen> {
 
   Future<void> _loadNetwork() async {
     try {
-      final data = await context.read<ApiService>().fetchBolognaNetwork();
+      final api = context.read<ApiService>();
+      final data = widget.hanoiHuce
+          ? await api.fetchHanoiHuceNetwork()
+          : await api.fetchBolognaNetwork();
       if (!mounted) return;
       setState(() {
-        _roads = (data['roads'] as List).map(_map).toList();
+        _roads = (data['roads'] as List).map(_map).map((road) {
+          if (!widget.hanoiHuce) return road;
+          final points = road['points'] as List;
+          var length = 0.0;
+          for (var i = 1; i < points.length; i++) {
+            final a = points[i - 1] as List;
+            final b = points[i] as List;
+            final dy = ((b[0] as num) - (a[0] as num)) * 110540;
+            final dx = ((b[1] as num) - (a[1] as num)) * 111320 *
+                math.cos(((a[0] as num) + (b[0] as num)) * math.pi / 360);
+            length += math.sqrt(dx * dx + dy * dy);
+          }
+          final kind = road['highway']?.toString() ?? 'residential';
+          return {
+            ...road,
+            'edge_id': road['id'].toString(),
+            'name': (road['name']?.toString().isNotEmpty ?? false)
+                ? road['name']
+                : kind,
+            'length_m': length.roundToDouble(),
+            'lanes': road['lanes'] ?? 1,
+            'base_speed_limit_kmh': switch (kind) {
+              'motorway' => 80.0,
+              'trunk' || 'primary' => 60.0,
+              'secondary' => 50.0,
+              'tertiary' => 40.0,
+              _ => 30.0,
+            },
+            'incident_allowed': true,
+          };
+        }).toList();
         _origin = data['default_origin']?.toString() ?? _origin;
         _destination = data['default_destination']?.toString() ?? _destination;
         _loadingNetwork = false;
@@ -148,10 +186,10 @@ class _BolognaScreenState extends State<BolognaScreen> {
     }
     setState(() => _busy = true);
     try {
-      final result = await context.read<ApiService>().previewBolognaRoutes(
-        _origin,
-        _destination,
-      );
+      final api = context.read<ApiService>();
+      final result = widget.hanoiHuce
+          ? await api.previewHanoiHuceRoutes(_origin, _destination)
+          : await api.previewBolognaRoutes(_origin, _destination);
       if (!mounted || request != _previewRequest) return;
       setState(() {
         _previewRoutes = (result['routes'] as List).map(_map).toList();
@@ -180,7 +218,11 @@ class _BolognaScreenState extends State<BolognaScreen> {
     if (_refreshing) return;
     _refreshing = true;
     try {
-      final state = await context.read<ApiService>().fetchBolognaState();
+      final api = context.read<ApiService>();
+      final rawState = widget.hanoiHuce
+          ? await api.fetchHanoiHuceState()
+          : await api.fetchBolognaState();
+      final state = widget.hanoiHuce ? _normalizeHanoiState(rawState) : rawState;
       if (!mounted) return;
       setState(() {
         _snapshot = state;
@@ -194,10 +236,59 @@ class _BolognaScreenState extends State<BolognaScreen> {
     }
   }
 
+  Map<String, dynamic> _normalizeHanoiState(Map<String, dynamic> state) {
+    final vehicles = (state['vehicles'] as List? ?? const []).map((raw) {
+      final vehicle = _map(raw);
+      return {
+        ...vehicle,
+        'vehicle_id': vehicle['id']?.toString() ?? '',
+        'points': [vehicle['lat'], vehicle['lon']],
+        'edge_id': vehicle['edge_id']?.toString() ?? '',
+        'next_edge': vehicle['next_edge'],
+        'speed_kmh': vehicle['speed_kmh'] ?? 0,
+      };
+    }).toList();
+    final incidents = (state['incidents'] as List? ?? const []).map((raw) {
+      final incident = _map(raw);
+      return {
+        ...incident,
+        'state': incident['state'] ?? 'scheduled',
+        'id': incident['id'],
+      };
+    }).toList();
+    return {
+      ...state,
+      'metrics': {
+        'requested': state['requested'] ?? _count.text,
+        'departed': state['departed'] ?? 0,
+        'active': state['vehicle_count'] ?? 0,
+        'arrived': state['arrived'] ?? 0,
+        'rerouted': 0,
+        'rerouted_en_route': 0,
+        'teleported_vehicles': 0,
+      },
+      'vehicles': vehicles,
+      'roads': state['roads'] ?? const [],
+      'incidents': incidents,
+      'routes': state['routes'] ?? const [],
+      'decisions': state['decisions'] ?? const [],
+    };
+  }
+
   Future<void> _start() async {
     setState(() => _busy = true);
     try {
-      final state = await context.read<ApiService>().startBolognaSimulation({
+      final state = widget.hanoiHuce
+          ? _normalizeHanoiState(
+              await context.read<ApiService>().startHanoiHuceSimulation(
+                count: int.parse(_count.text),
+                departureWindowSeconds: double.parse(_window.text),
+                seed: int.parse(_seed.text),
+                speed: double.parse(_speed.text),
+                incidents: List<Map<String, dynamic>>.of(_plannedIncidents),
+              ),
+            )
+          : await context.read<ApiService>().startBolognaSimulation({
         'origin': _origin,
         'destination': _destination,
         'count': int.parse(_count.text),
@@ -225,9 +316,11 @@ class _BolognaScreenState extends State<BolognaScreen> {
 
   Future<void> _control(String action) async {
     try {
-      final state = await context.read<ApiService>().controlBolognaSimulation(
-        action,
-      );
+      final api = context.read<ApiService>();
+      final rawState = widget.hanoiHuce
+          ? await api.controlHanoiHuceSimulation(action)
+          : await api.controlBolognaSimulation(action);
+      final state = widget.hanoiHuce ? _normalizeHanoiState(rawState) : rawState;
       if (!mounted) return;
       setState(() => _snapshot = state);
       if (action != 'stop') _startPolling();
@@ -255,7 +348,11 @@ class _BolognaScreenState extends State<BolognaScreen> {
       if (_running) {
         incident.remove('id');
         incident.remove('state');
-        await context.read<ApiService>().addBolognaIncident(incident);
+        if (widget.hanoiHuce) {
+          await context.read<ApiService>().addHanoiHuceIncident(incident);
+        } else {
+          await context.read<ApiService>().addBolognaIncident(incident);
+        }
         _startPolling();
       } else {
         incident['start_s'] = double.parse(_incidentStart.text);
@@ -273,7 +370,11 @@ class _BolognaScreenState extends State<BolognaScreen> {
 
   Future<void> _clearIncident(String id) async {
     try {
-      await context.read<ApiService>().clearBolognaIncident(id);
+      if (widget.hanoiHuce) {
+        await context.read<ApiService>().clearHanoiHuceIncident(id);
+      } else {
+        await context.read<ApiService>().clearBolognaIncident(id);
+      }
       _startPolling();
     } catch (error) {
       if (mounted) setState(() => _error = _message(error));
@@ -308,7 +409,7 @@ class _BolognaScreenState extends State<BolognaScreen> {
 
   LatLng _midpoint(String? id) {
     final points = _roadPoints(_road(id));
-    if (points.isEmpty) return _bolognaCenter;
+    if (points.isEmpty) return _mapCenter;
     return points[points.length ~/ 2];
   }
 
@@ -345,9 +446,9 @@ class _BolognaScreenState extends State<BolognaScreen> {
       }
     }
     if (nearest == null || distance > 70) {
-      setState(
-        () => _error = 'Chạm gần một đoạn đường trong mạng Bologna hơn.',
-      );
+      setState(() => _error = widget.hanoiHuce
+          ? 'Chạm gần một đoạn đường trong mạng Hà Nội hơn.'
+          : 'Chạm gần một đoạn đường trong mạng Bologna hơn.');
       return;
     }
     final id = nearest['edge_id'].toString();
@@ -385,6 +486,9 @@ class _BolognaScreenState extends State<BolognaScreen> {
       ...(_snapshot['incidents'] as List? ?? const []).map(_map),
       if (!_running) ..._plannedIncidents,
     ];
+    for (final incident in incidents.where((item) => item['state'] == 'active')) {
+      liveRoads[incident['edge_id'].toString()] = const {'incident_active': true};
+    }
     final vehicles = (_snapshot['vehicles'] as List? ?? const [])
         .map(_map)
         .toList();
@@ -401,7 +505,7 @@ class _BolognaScreenState extends State<BolognaScreen> {
           FlutterMap(
             mapController: _mapController,
             options: MapOptions(
-              initialCenter: _bolognaCenter,
+              initialCenter: _mapCenter,
               initialZoom: 13.5,
               minZoom: 11,
               maxZoom: 19,
@@ -522,12 +626,14 @@ class _BolognaScreenState extends State<BolognaScreen> {
                     children: [
                       const Icon(Icons.route, color: Color(0xFF167D72)),
                       const SizedBox(width: 8),
-                      const Expanded(
+                      Expanded(
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
                             Text(
-                              'Mô phỏng điều phối Bologna',
+                              widget.hanoiHuce
+                                  ? 'Mô phỏng điều phối Hà Nội – HUCE'
+                                  : 'Mô phỏng điều phối Bologna',
                               style: TextStyle(fontWeight: FontWeight.bold),
                             ),
                             Text(
@@ -643,7 +749,9 @@ class _BolognaScreenState extends State<BolognaScreen> {
             Expanded(
               child: Text(
                 _loadingNetwork
-                    ? 'Đang tải mạng Bologna…'
+                    ? (widget.hanoiHuce
+                          ? 'Đang tải mạng Hà Nội – HUCE…'
+                          : 'Đang tải mạng Bologna…')
                     : '${_roads.length} đoạn đường',
                 style: const TextStyle(fontWeight: FontWeight.w600),
               ),
@@ -705,13 +813,18 @@ class _BolognaScreenState extends State<BolognaScreen> {
             isDense: true,
             border: OutlineInputBorder(),
           ),
-          items: const [
-            DropdownMenuItem(value: 'adaptive', child: Text('Adaptive B6')),
-            DropdownMenuItem(value: 'original', child: Text('Giữ tuyến gốc')),
+          items: [
+            if (!widget.hanoiHuce)
+              DropdownMenuItem(value: 'adaptive', child: Text('Adaptive B6')),
             DropdownMenuItem(
-              value: 'compare',
-              child: Text('So sánh hai chính sách'),
+              value: 'original',
+              child: Text(widget.hanoiHuce ? 'Tuyến gốc HUCE' : 'Giữ tuyến gốc'),
             ),
+            if (!widget.hanoiHuce)
+              DropdownMenuItem(
+                value: 'compare',
+                child: Text('So sánh hai chính sách'),
+              ),
           ],
           onChanged: _running
               ? null
