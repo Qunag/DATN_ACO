@@ -24,6 +24,10 @@ import math
 import random
 import socket
 import argparse
+import gzip
+import heapq
+import xml.etree.ElementTree as ET
+from functools import lru_cache
 from pathlib import Path
 from typing import Dict, List, Tuple
 
@@ -36,6 +40,7 @@ PROJECT_DIR = Path(__file__).resolve().parent.parent
 SCRIPTS_DIR = PROJECT_DIR / "scripts"
 WEB_DIR     = PROJECT_DIR / "web"
 OSM_DATA_FILE = WEB_DIR / "data" / "osm_network.json"
+HUCE_OSM_FILE = PROJECT_DIR / "scenarios" / "hanoi-huce" / "hanoi.osm.xml.gz"
 
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
@@ -52,8 +57,10 @@ import logging
 
 app = Flask(__name__, static_folder=str(WEB_DIR), static_url_path="")
 from scripts.bologna_api import create_bologna_blueprint
+from scripts.huce_simulation import HuceSimulation
 
 app.register_blueprint(create_bologna_blueprint())
+HUCE_SIMULATION = HuceSimulation()
 log = logging.getLogger('werkzeug')
 log.setLevel(logging.ERROR)
 
@@ -138,6 +145,167 @@ def get_topology():
         "junctions": NETWORK_CACHE.get("junctions", {}),
         "edges": edges_summary,
     })
+
+
+@lru_cache(maxsize=1)
+def load_huce_roads():
+    """Read the checked-in HUCE OSM extract and return Flutter map polylines."""
+    if not HUCE_OSM_FILE.is_file():
+        raise FileNotFoundError(f"Missing HUCE OSM file: {HUCE_OSM_FILE}")
+    with gzip.open(HUCE_OSM_FILE, "rb") as source:
+        root = ET.parse(source).getroot()
+    nodes = {
+        node.attrib["id"]: [float(node.attrib["lat"]), float(node.attrib["lon"])]
+        for node in root.findall("node")
+    }
+    excluded = {"footway", "path", "steps", "cycleway", "pedestrian", "bridleway", "corridor", "construction", "proposed"}
+    roads = []
+    for way in root.findall("way"):
+        tags = {tag.attrib.get("k"): tag.attrib.get("v") for tag in way.findall("tag")}
+        highway = tags.get("highway")
+        if not highway or highway in excluded:
+            continue
+        points = [nodes[nd.attrib["ref"]] for nd in way.findall("nd") if nd.attrib.get("ref") in nodes]
+        if len(points) < 2:
+            continue
+        roads.append({"id": way.attrib["id"], "name": tags.get("name", ""), "highway": highway,
+                      "points": points, "node_refs": [nd.attrib["ref"] for nd in way.findall("nd") if nd.attrib.get("ref") in nodes],
+                      "lanes": int(tags.get("lanes", "1").split(";")[0]) if tags.get("lanes", "1").split(";")[0].isdigit() else 1,
+                      "oneway": tags.get("oneway", "no") in ("yes", "1", "true")})
+    return roads
+
+
+@lru_cache(maxsize=1)
+def load_huce_route_graph():
+    roads = load_huce_roads()
+    by_id = {road["id"]: road for road in roads}
+    graph = {}
+    for road in roads:
+        refs = road["node_refs"]
+        points = road["points"]
+        oneway = road.get("oneway", False)
+        for left, right, a, b in zip(refs, refs[1:], points, points[1:]):
+            distance = math.hypot((b[0] - a[0]) * 111000, (b[1] - a[1]) * 111000 * math.cos(math.radians(a[0])))
+            graph.setdefault(left, []).append((right, road["id"], distance))
+            if not oneway:
+                graph.setdefault(right, []).append((left, road["id"], distance))
+    return graph, by_id
+
+
+@app.route("/api/hanoi-huce/network", methods=["GET"])
+def get_huce_topology():
+    """Return the Hà Nội–HUCE road geometry for the Flutter map."""
+    try:
+        roads = load_huce_roads()
+    except (OSError, ET.ParseError) as error:
+        return jsonify({"status": "error", "message": str(error)}), 500
+    return jsonify({
+        "status": "success",
+        "metadata": {"name": "Hà Nội – Đại học Xây dựng Hà Nội", "center": [21.003304, 105.843209]},
+        "total_roads": len(roads),
+        "roads": roads,
+        "default_origin": next((road["id"] for road in roads if road["highway"] in ("primary", "secondary")), roads[0]["id"] if roads else ""),
+        "default_destination": next((road["id"] for road in reversed(roads) if road["highway"] in ("primary", "secondary")), roads[-1]["id"] if roads else ""),
+    })
+
+
+@app.route("/api/hanoi-huce/routes", methods=["POST"])
+def preview_huce_routes():
+    data = request.get_json(silent=True) or {}
+    origin, destination = str(data.get("origin", "")), str(data.get("destination", ""))
+    graph, roads = load_huce_route_graph()
+    if origin not in roads or destination not in roads:
+        return jsonify({"error": "Không tìm thấy đường A hoặc B trong mạng HUCE."}), 400
+    starts, targets = set(roads[origin]["node_refs"]), set(roads[destination]["node_refs"])
+    distances = {node: 0.0 for node in starts}
+    previous = {}
+    queue = [(0.0, node) for node in starts]
+    heapq.heapify(queue)
+    end = None
+    while queue:
+        cost, node = heapq.heappop(queue)
+        if cost != distances.get(node):
+            continue
+        if node in targets:
+            end = node
+            break
+        for neighbor, road_id, length in graph.get(node, ()):
+            candidate = cost + length
+            if candidate < distances.get(neighbor, float("inf")):
+                distances[neighbor] = candidate
+                previous[neighbor] = (node, road_id)
+                heapq.heappush(queue, (candidate, neighbor))
+    if end is None:
+        return jsonify({"routes": []})
+    ids = []
+    node = end
+    while node in previous:
+        parent, road_id = previous[node]
+        ids.append(road_id)
+        node = parent
+    ids.reverse()
+    edges = list(dict.fromkeys([origin, *ids, destination]))
+    length_m = round(sum(_huce_road_length(roads[road_id]) for road_id in edges), 1)
+    return jsonify({"routes": [{"route_id": "huce-shortest", "edges": edges, "length_m": length_m,
+                                "estimated_s": round(length_m / 8.33, 1), "probability": 1.0}]})
+
+
+def _huce_road_length(road):
+    points = road["points"]
+    return sum(math.hypot((b[0] - a[0]) * 111000, (b[1] - a[1]) * 111000 * math.cos(math.radians(a[0])))
+               for a, b in zip(points, points[1:]))
+
+
+@app.route("/api/hanoi-huce/state", methods=["GET"])
+def get_huce_state():
+    return jsonify(HUCE_SIMULATION.get_state())
+
+
+@app.route("/api/hanoi-huce/start", methods=["POST"])
+def start_huce_simulation():
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({"error": "Yêu cầu phải là một đối tượng JSON."}), 400
+    try:
+        return jsonify(HUCE_SIMULATION.start(data)), 202
+    except ValueError as error:
+        return jsonify({"error": str(error)}), 400
+    except RuntimeError as error:
+        return jsonify({"error": str(error)}), 409
+
+
+@app.route("/api/hanoi-huce/control", methods=["POST"])
+def control_huce_simulation():
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({"error": "Yêu cầu phải là một đối tượng JSON."}), 400
+    try:
+        return jsonify(HUCE_SIMULATION.control(data.get("action")))
+    except ValueError as error:
+        return jsonify({"error": str(error)}), 400
+    except RuntimeError as error:
+        return jsonify({"error": str(error)}), 409
+
+
+@app.route("/api/hanoi-huce/incidents", methods=["POST"])
+def add_huce_incident():
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({"error": "Yêu cầu phải là một đối tượng JSON."}), 400
+    try:
+        return jsonify(HUCE_SIMULATION.add_incident(data)), 201
+    except ValueError as error:
+        return jsonify({"error": str(error)}), 400
+    except RuntimeError as error:
+        return jsonify({"error": str(error)}), 409
+
+
+@app.route("/api/hanoi-huce/incidents/<incident_id>/clear", methods=["POST"])
+def clear_huce_incident(incident_id):
+    try:
+        return jsonify(HUCE_SIMULATION.clear_incident(incident_id))
+    except ValueError as error:
+        return jsonify({"error": str(error)}), 404
 
 
 @app.route("/api/traffic/live-status", methods=["GET"])
